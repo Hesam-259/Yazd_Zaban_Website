@@ -1,0 +1,15 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /teacher
+Disallow: /dashboard
+Disallow: /learn
+Disallow: /orders
+Disallow: /messages
+Disallow: /notifications
+Disallow: /profile
+Disallow: /submissions
+Disallow: /payments
+Disallow: /auth
+
+Sitemap: https://yazdzaban.ir/sitemap.xml

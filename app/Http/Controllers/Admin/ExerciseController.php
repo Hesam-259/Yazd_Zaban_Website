@@ -1,0 +1,103 @@
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\Course;
+use App\Models\Exercise;
+use App\Models\Lesson;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+
+class ExerciseController extends CrudController
+{
+    protected function model(): string
+    {
+        return Exercise::class;
+    }
+
+    protected function routePrefix(): string
+    {
+        return 'admin.exercises';
+    }
+
+    protected function title(): string
+    {
+        return __('Exercises');
+    }
+
+    protected function searchable(): array
+    {
+        return ['title', 'instructions'];
+    }
+
+    protected function with(): array
+    {
+        return ['course'];
+    }
+
+    protected function withCount(): array
+    {
+        return ['questions'];
+    }
+
+    protected function indexFilters(): array
+    {
+        return ['type' => 'type', 'level' => 'level'];
+    }
+
+    protected function columns(): array
+    {
+        return [
+            ['label' => __('Title'), 'value' => fn ($e) => $e->title],
+            ['label' => __('Type'), 'value' => fn ($e) => Exercise::TYPES[$e->type] ?? $e->type],
+            ['label' => __('Level'), 'value' => fn ($e) => $e->level],
+            ['label' => __('Questions'), 'value' => fn ($e) => $e->questions_count ?? $e->questions()->count()],
+            ['label' => __('Status'), 'value' => fn ($e) => $e->is_published ? __('Published') : __('Draft')],
+        ];
+    }
+
+    protected function fields(): array
+    {
+        return [
+            ['name' => 'title', 'label' => __('Title'), 'type' => 'text', 'required' => true],
+            ['name' => 'course_id', 'label' => __('Course'), 'type' => 'select', 'options' => fn () => ['' => '—'] + Course::orderBy('title')->pluck('title', 'id')->all()],
+            ['name' => 'lesson_id', 'label' => 'Lesson', 'type' => 'select', 'options' => fn () => ['' => '—'] + Lesson::orderBy('title')->pluck('title', 'id')->all()],
+            ['name' => 'type', 'label' => __('Type'), 'type' => 'select', 'options' => Exercise::TYPES],
+            ['name' => 'level', 'label' => __('Level'), 'type' => 'select', 'options' => array_combine(config('yazd.levels'), config('yazd.levels'))],
+            ['name' => 'difficulty', 'label' => 'Difficulty', 'type' => 'select', 'options' => ['easy' => 'Easy', 'medium' => 'Medium', 'hard' => 'Hard']],
+            ['name' => 'instructions', 'label' => 'Instructions', 'type' => 'textarea'],
+            ['name' => 'passage', 'label' => 'Passage / prompt', 'type' => 'textarea', 'rows' => 8],
+            ['name' => 'media_url', 'label' => 'Audio / video URL', 'type' => 'text'],
+            ['name' => 'time_limit_minutes', 'label' => 'Time limit (minutes)', 'type' => 'number'],
+            ['name' => 'randomized', 'label' => 'Randomize questions', 'type' => 'checkbox'],
+            ['name' => 'is_published', 'label' => __('Published'), 'type' => 'checkbox'],
+        ];
+    }
+
+    protected function rules(?Model $record): array
+    {
+        return [
+            'title' => ['required', 'string', 'max:200'],
+            'course_id' => ['nullable', 'exists:courses,id'],
+            'lesson_id' => ['nullable', 'exists:lessons,id'],
+            'type' => ['required', Rule::in(array_keys(Exercise::TYPES))],
+            'level' => ['required', 'in:'.implode(',', config('yazd.levels'))],
+            'difficulty' => ['required', 'in:easy,medium,hard'],
+            'instructions' => ['nullable', 'string', 'max:5000'],
+            'passage' => ['nullable', 'string', 'max:50000'],
+            'media_url' => ['nullable', 'string', 'max:500'],
+            'time_limit_minutes' => ['nullable', 'integer', 'min:1', 'max:300'],
+            'randomized' => ['nullable', 'boolean'],
+            'is_published' => ['nullable', 'boolean'],
+        ];
+    }
+
+    protected function prepareData(array $data, ?Model $record, Request $request): array
+    {
+        $data['slug'] = Exercise::uniqueSlug($data['title'], $record?->id);
+        $data['created_by'] = $data['created_by'] ?? auth()->id();
+
+        return $data;
+    }
+}

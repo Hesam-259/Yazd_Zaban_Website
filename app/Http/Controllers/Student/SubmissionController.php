@@ -1,0 +1,89 @@
+<?php
+
+namespace App\Http\Controllers\Student;
+
+use App\Http\Controllers\Controller;
+use App\Models\Exercise;
+use App\Models\Submission;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+
+class SubmissionController extends Controller
+{
+    public function index(Request $request)
+    {
+        return view('student.submissions.index', [
+            'submissions' => Submission::query()->where('user_id', $request->user()->id)->with('exercise')->latest()->paginate(10),
+        ]);
+    }
+
+    public function create(Request $request)
+    {
+        $exercise = $request->filled('exercise_id') ? Exercise::query()->where('is_published', true)->find($request->integer('exercise_id')) : null;
+        $type = $request->input('type', $exercise && in_array($exercise->type, ['speaking', 'pronunciation'], true) ? 'speaking' : 'writing');
+        abort_unless(in_array($type, ['writing', 'speaking'], true), 404);
+
+        return view('student.submissions.create', ['exercise' => $exercise, 'type' => $type]);
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate([
+            'type' => ['required', 'in:writing,speaking'],
+            'exercise_id' => ['nullable', 'integer'],
+            'prompt' => ['nullable', 'string', 'max:1000'],
+            'text_content' => ['required_if:type,writing', 'nullable', 'string', 'max:20000'],
+            'audio' => ['required_if:type,speaking', 'nullable', 'file', 'mimes:mp3,wav,ogg,m4a,webm', 'max:'.(int) config('yazd.uploads.submission_audio_kb', 20480)],
+        ]);
+        $exercise = null;
+        if (! empty($data['exercise_id'])) {
+            $exercise = Exercise::query()->where('is_published', true)->find($data['exercise_id']);
+        }
+        $audioPath = null;
+        if ($request->hasFile('audio')) {
+            $file = $request->file('audio');
+            // Validate detected MIME type, not only the extension.
+            $allowed = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/mp4', 'audio/webm', 'audio/x-m4a'];
+            if (! in_array($file->getMimeType(), $allowed, true)) {
+                return back()->withInput()->withErrors(['audio' => __('media.invalid_type')]);
+            }
+            $audioPath = $file->store('submissions/audio', 'local');
+        }
+        $submission = Submission::create([
+            'user_id' => $request->user()->id,
+            'exercise_id' => $exercise?->id,
+            'course_id' => $exercise?->course_id,
+            'type' => $data['type'],
+            'prompt' => $data['prompt'] ?? $exercise?->instructions,
+            'audio_path' => $audioPath,
+            'text_content' => $data['text_content'] ?? null,
+            'status' => 'pending',
+        ]);
+
+        return redirect()->route('submissions.show', $submission)->with('status', __('Saved.'));
+    }
+
+    public function show(Request $request, Submission $submission)
+    {
+        $user = $request->user();
+        $isTeacher = $user->isTeacher() && (
+            ($submission->course && $submission->course->teacher_id === $user->id)
+            || $submission->exercise?->course?->teacher_id === $user->id
+            || $user->hasRole('admin')
+        );
+        abort_unless($submission->user_id === $user->id || $isTeacher || $user->isAdmin(), 403);
+
+        return view('student.submissions.show', ['submission' => $submission->load(['exercise', 'grader', 'user', 'course'])]);
+    }
+
+    public function audio(Request $request, Submission $submission)
+    {
+        $user = $request->user();
+        $allowed = $submission->user_id === $user->id || $user->isAdmin()
+            || ($user->isTeacher() && $submission->course && $submission->course->teacher_id === $user->id);
+        abort_unless($allowed, 403);
+        abort_unless($submission->audio_path && Storage::disk('local')->exists($submission->audio_path), 404);
+
+        return Storage::disk('local')->response($submission->audio_path);
+    }
+}

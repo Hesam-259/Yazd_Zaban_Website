@@ -1,0 +1,16 @@
+{
+  "name": "Yazd Zaban | یزد زبان",
+  "short_name": "Yazd Zaban",
+  "description": "English learning platform for Persian-speaking learners (B1–C2)",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f6efe3",
+  "theme_color": "#0f5c5c",
+  "lang": "fa",
+  "dir": "rtl",
+  "icons": [
+    {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+    {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+  ]
+}

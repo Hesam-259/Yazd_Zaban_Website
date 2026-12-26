@@ -1,0 +1,20 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Payment extends Model
+{
+    protected $fillable = ['order_id', 'gateway', 'authority', 'reference_id', 'amount', 'status', 'payload', 'verified_at'];
+
+    protected function casts(): array
+    {
+        return ['payload' => 'array', 'verified_at' => 'datetime'];
+    }
+
+    public function order()
+    {
+        return $this->belongsTo(Order::class);
+    }
+}
