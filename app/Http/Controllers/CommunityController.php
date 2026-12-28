@@ -8,8 +8,11 @@ use App\Models\CommunityReply;
 use App\Models\Message;
 use App\Models\Report;
 use App\Services\AuditService;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class CommunityController extends Controller
 {
@@ -89,25 +92,59 @@ class CommunityController extends Controller
         }
         $post = CommunityPost::published()->where('slug', $slug)->firstOrFail();
         $data = $request->validate(['body' => ['required', 'string', 'max:5000'], 'parent_id' => ['nullable', 'integer']]);
+
         $parentId = null;
         if (! empty($data['parent_id'])) {
-            $parent = CommunityReply::query()->where('post_id', $post->id)->find($data['parent_id']);
-            $parentId = $parent?->id;
+            $parent = CommunityReply::query()
+                ->where('post_id', $post->id)
+                ->where('status', 'published')
+                ->find($data['parent_id']);
+            if (! $parent) {
+                throw ValidationException::withMessages(['parent_id' => __('The selected reply does not belong to this post.')]);
+            }
+            if ($this->replyDepth($parent) >= 3) {
+                throw ValidationException::withMessages(['parent_id' => __('Reply nesting is too deep. Reply to the main thread instead.')]);
+            }
+            $parentId = $parent->id;
         }
+
         $requireApproval = filter_var(site_setting('community_require_approval', config('yazd.public_defaults.community_require_approval', '1')), FILTER_VALIDATE_BOOL);
-        $reply = CommunityReply::create([
-            'post_id' => $post->id,
-            'user_id' => $request->user()->id,
-            'parent_id' => $parentId,
-            'body' => $data['body'],
-            'status' => $requireApproval ? 'pending' : 'published',
-        ]);
-        if (! $requireApproval) {
-            $post->increment('replies_count');
-        }
+        $reply = DB::transaction(function () use ($post, $request, $parentId, $data, $requireApproval) {
+            $lockedPost = CommunityPost::query()->lockForUpdate()->findOrFail($post->id);
+            $reply = CommunityReply::create([
+                'post_id' => $lockedPost->id,
+                'user_id' => $request->user()->id,
+                'parent_id' => $parentId,
+                'body' => $data['body'],
+                'status' => $requireApproval ? 'pending' : 'published',
+            ]);
+            if (! $requireApproval) {
+                $lockedPost->syncRepliesCount();
+            }
+
+            return $reply;
+        });
         AuditService::log('community.reply.create', $reply);
 
         return redirect()->route('community.show', $post->slug)->with('status', __('Saved.'));
+    }
+
+    private function replyDepth(CommunityReply $reply): int
+    {
+        $depth = 0;
+        $parentId = $reply->parent_id;
+        $seen = [$reply->id];
+        while ($parentId && $depth < 10 && ! in_array($parentId, $seen, true)) {
+            $seen[] = $parentId;
+            $parent = CommunityReply::query()->where('post_id', $reply->post_id)->find($parentId);
+            if (! $parent) {
+                break;
+            }
+            $depth++;
+            $parentId = $parent->parent_id;
+        }
+
+        return $depth;
     }
 
     public function markAnswer(Request $request, string $slug, CommunityReply $reply)
@@ -121,8 +158,16 @@ class CommunityController extends Controller
         if (! ($post->user_id === $user->id || $user->hasRole('teacher', 'admin'))) {
             abort(403);
         }
-        $post->replies()->update(['is_answer' => false]);
-        $reply->update(['is_answer' => true]);
+        if ($reply->status !== 'published') {
+            return back()->withErrors(['reply' => __('Only a visible reply can be marked as the answer.')]);
+        }
+        DB::transaction(function () use ($post, $reply) {
+            CommunityPost::query()->lockForUpdate()->findOrFail($post->id);
+            CommunityReply::query()->where('post_id', $post->id)->lockForUpdate()->get();
+            $post->replies()->update(['is_answer' => false]);
+            $reply->update(['is_answer' => true]);
+        });
+        AuditService::log('community.answer.mark', $reply, ['post_id' => $post->id]);
 
         return back()->with('status', __('Saved.'));
     }
@@ -155,14 +200,21 @@ class CommunityController extends Controller
         if ($duplicate) {
             return back()->with('status', __('You already reported this item. Our team will review it.'));
         }
-        $report = Report::create([
-            'reporter_id' => $request->user()->id,
-            'reportable_type' => $class,
-            'reportable_id' => $target->getKey(),
-            'reason' => $data['reason'],
-            'details' => $data['details'] ?? null,
-            'status' => 'open',
-        ]);
+
+        try {
+            $report = Report::create([
+                'reporter_id' => $request->user()->id,
+                'reportable_type' => $class,
+                'reportable_id' => $target->getKey(),
+                'open_key' => hash('sha256', $request->user()->id.'|'.$class.'|'.$target->getKey()),
+                'reason' => $data['reason'],
+                'details' => $data['details'] ?? null,
+                'status' => 'open',
+            ]);
+        } catch (QueryException) {
+            // Unique open_key makes duplicate prevention atomic on MySQL/MariaDB and SQLite.
+            return back()->with('status', __('You already reported this item. Our team will review it.'));
+        }
         AuditService::log('community.report', $report);
 
         return back()->with('status', __('Reported. Thank you.'));

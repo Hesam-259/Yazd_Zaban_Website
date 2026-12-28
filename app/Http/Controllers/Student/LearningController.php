@@ -17,8 +17,10 @@ class LearningController extends Controller
     private function ensureCourseVisible(Request $request, Course $course): void
     {
         $user = $request->user();
-        $canPreview = $user && ($user->isAdmin() || ($user->isTeacher() && $course->teacher_id === $user->id));
-        abort_unless($course->isPublished() || $canPreview, 404);
+        $hasAccess = $user && $this->enrollments->hasAccess($user, $course);
+        $canPreview = $user && ($user->isAdmin() || ($user->isTeacher() && (int) $course->teacher_id === (int) $user->id));
+        // Archived courses keep existing students. Draft/unpublished courses stay hidden from others.
+        abort_unless($course->isPublished() || $canPreview || ($course->status === 'archived' && $hasAccess), 404);
     }
 
     public function course(Request $request, Course $course)
@@ -45,7 +47,7 @@ class LearningController extends Controller
         abort_unless($lesson->course_id === $course->id, 404);
         $this->ensureCourseVisible($request, $course);
         $hasAccess = $this->enrollments->hasAccess($request->user(), $course);
-        abort_unless($hasAccess || $lesson->is_free_preview, 403);
+        abort_unless($hasAccess || ($course->isPublished() && $lesson->is_free_preview), 403);
 
         $ordered = $course->lessons()->get();
         $index = $ordered->search(fn ($l) => $l->id === $lesson->id);
@@ -72,7 +74,7 @@ class LearningController extends Controller
         abort_unless($lesson->course_id === $course->id, 404);
         $this->ensureCourseVisible($request, $course);
         $hasAccess = $this->enrollments->hasAccess($request->user(), $course);
-        abort_unless($hasAccess || $lesson->is_free_preview, 403);
+        abort_unless($hasAccess || ($course->isPublished() && $lesson->is_free_preview), 403);
 
         $data = $request->validate([
             'watched_seconds' => ['nullable', 'integer', 'min:0', 'max:86400'],
@@ -107,7 +109,8 @@ class LearningController extends Controller
         abort_unless(feature_enabled('courses'), 404);
         abort_unless($lesson->course_id === $course->id, 404);
         $this->ensureCourseVisible($request, $course);
-        abort_unless($this->enrollments->hasAccess($request->user(), $course) || $lesson->is_free_preview, 403);
+        $hasAccess = $this->enrollments->hasAccess($request->user(), $course);
+        abort_unless($hasAccess || ($course->isPublished() && $lesson->is_free_preview), 403);
         abort_unless($lesson->downloadable && $lesson->attachment_path, 404);
         abort_if(str_contains($lesson->attachment_path, '..') || str_starts_with($lesson->attachment_path, '/'), 404);
         $headers = ['X-Content-Type-Options' => 'nosniff', 'Cache-Control' => 'private, no-store'];

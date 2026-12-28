@@ -28,6 +28,11 @@ class Conversation extends Model
         return $this->hasMany(Message::class)->oldest();
     }
 
+    public function latestMessage()
+    {
+        return $this->hasOne(Message::class)->latestOfMany();
+    }
+
     public function involves(int $userId): bool
     {
         return $this->student_id === $userId || $this->teacher_id === $userId;

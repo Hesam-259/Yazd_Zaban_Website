@@ -37,7 +37,11 @@
                     </div>
                 @elseif($lesson->type === 'pdf')
                     @if($lesson->media_url)
-                        <iframe class="media-frame" style="aspect-ratio:4/3;background:var(--surface-2)" src="{{ $lesson->media_url }}" title="{{ $lesson->title }}"></iframe>
+                        @if(safe_embed_url($lesson->media_url))
+                            <iframe class="media-frame" sandbox="allow-scripts allow-same-origin allow-presentation" referrerpolicy="no-referrer" loading="lazy" style="aspect-ratio:4/3;background:var(--surface-2)" src="{{ safe_embed_url($lesson->media_url) }}" title="{{ $lesson->title }}"></iframe>
+                        @else
+                            <div class="alert"><a class="btn btn-outline" href="{{ $lesson->media_url }}" target="_blank" rel="noopener noreferrer nofollow">{{ __('Open media') }}</a></div>
+                        @endif
                     @endif
                 @endif
                 @if($lesson->content)

@@ -10,6 +10,7 @@ use App\Models\ExerciseAttempt;
 use App\Models\Lesson;
 use App\Models\LessonProgress;
 use App\Models\User;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 
 class EnrollmentService
@@ -21,7 +22,7 @@ class EnrollmentService
         return DB::transaction(function () use ($user, $course, $source) {
             $enrollment = Enrollment::query()->firstOrCreate(
                 ['user_id' => $user->id, 'course_id' => $course->id],
-                ['source' => $source, 'status' => 'active', 'enrolled_at' => now()],
+                ['source' => $source, 'status' => 'active', 'enrolled_at' => now(), 'cycle_started_at' => now()],
             );
 
             if ($enrollment->status !== 'active') {
@@ -30,13 +31,11 @@ class EnrollmentService
                     'status' => 'active',
                     'source' => $source,
                     'enrolled_at' => now(),
-                    // A repurchased course needs a fresh completion before a new certificate.
+                    // Keep old progress and attempts as academic history. A new cycle starts now.
+                    'cycle_started_at' => now(),
                     'completed_at' => $wasRevoked ? null : $enrollment->completed_at,
                 ]);
                 if ($wasRevoked) {
-                    LessonProgress::query()->where('user_id', $user->id)->where('course_id', $course->id)->delete();
-                    $exerciseIds = Exercise::query()->where('course_id', $course->id)->pluck('id');
-                    ExerciseAttempt::query()->where('user_id', $user->id)->whereIn('exercise_id', $exerciseIds)->delete();
                     AuditService::log('enrollment.reactivate', $enrollment, ['user_id' => $user->id, 'course_id' => $course->id, 'source' => $source]);
                 }
             }
@@ -99,11 +98,18 @@ class EnrollmentService
             return true;
         }
         $course = $exercise->course;
-        if (! $course || ! $course->isPublished()) {
+        if (! $course) {
             return false;
         }
-        if ($user->isTeacher() && $course->teacher_id === $user->id) {
+        if ($user->isTeacher() && (int) $course->teacher_id === (int) $user->id) {
             return true;
+        }
+        if ($course->status === 'archived') {
+            // Existing active enrollments keep access to archived courses. Other visitors do not.
+            return $this->hasAccess($user, $course);
+        }
+        if (! $course->isPublished()) {
+            return false;
         }
 
         return $this->hasAccess($user, $course);
@@ -118,10 +124,12 @@ class EnrollmentService
     public function progressSummary(User $user, Course $course): array
     {
         $total = Lesson::query()->where('course_id', $course->id)->count();
+        $cutoff = $this->enrollmentFor($user, $course)?->cycle_started_at;
         $completed = LessonProgress::query()
             ->where('user_id', $user->id)
             ->where('course_id', $course->id)
             ->whereNotNull('completed_at')
+            ->when($cutoff, fn ($q) => $q->where('completed_at', '>=', $cutoff))
             ->count();
         $percent = $total > 0 ? (int) floor($completed / $total * 100) : 0;
 
@@ -135,15 +143,17 @@ class EnrollmentService
             return false;
         }
         if ($course->completion_require_exercises) {
+            $cutoff = $this->enrollmentFor($user, $course)?->cycle_started_at;
             $exerciseIds = Exercise::query()->where('course_id', $course->id)->where('is_published', true)->pluck('id');
             foreach ($exerciseIds as $exerciseId) {
-                // Only a genuinely graded attempt can satisfy completion. Pending manual
-                // submissions do not count, and the passing threshold is 60%.
+                // Only a genuinely graded attempt from the current enrollment cycle can satisfy
+                // completion. Old attempts are preserved but do not count after repurchase.
                 $best = ExerciseAttempt::query()
                     ->where('exercise_id', $exerciseId)
                     ->where('user_id', $user->id)
                     ->where('status', 'graded')
                     ->whereNotNull('score')
+                    ->when($cutoff, fn ($q) => $q->where('submitted_at', '>=', $cutoff))
                     ->orderByDesc('score')
                     ->first();
                 if (! $best || (float) $best->max_score <= 0 || ((float) $best->score / (float) $best->max_score) < 0.6) {
@@ -175,12 +185,22 @@ class EnrollmentService
                 ->lockForUpdate()
                 ->first();
             if (! $progress) {
-                $progress = new LessonProgress([
-                    'user_id' => $user->id,
-                    'lesson_id' => $lesson->id,
-                    'watched_seconds' => 0,
-                    'last_position_seconds' => 0,
-                ]);
+                try {
+                    $progress = LessonProgress::create([
+                        'user_id' => $user->id,
+                        'lesson_id' => $lesson->id,
+                        'course_id' => $course->id,
+                        'watched_seconds' => 0,
+                        'last_position_seconds' => 0,
+                    ]);
+                } catch (QueryException) {
+                    // Another request created the same progress row first (unique user/lesson).
+                    $progress = LessonProgress::query()
+                        ->where('user_id', $user->id)
+                        ->where('lesson_id', $lesson->id)
+                        ->lockForUpdate()
+                        ->firstOrFail();
+                }
             }
             $progress->course_id = $course->id;
 

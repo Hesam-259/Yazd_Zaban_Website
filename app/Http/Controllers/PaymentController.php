@@ -33,9 +33,25 @@ class PaymentController extends Controller
             return redirect()->route('orders.index')->withErrors(['payment' => __('payment.invalid_callback')]);
         }
 
-        $message = $order->status === 'paid' ? __('payment.paid') : __('payment.failed');
+        $order->load('payments');
+        $payment = $order->payments->sortByDesc('id')->first();
+
+        if ($order->status === 'paid') {
+            $key = 'status';
+            $message = __('payment.paid');
+        } elseif ($payment && $payment->status === 'reconciliation_required') {
+            $key = 'error';
+            $message = __('payment.reconciliation_required');
+        } elseif ($payment && in_array($payment->status, ['initializing', 'initiated', 'verifying'], true)) {
+            $key = 'status';
+            $message = __('payment.verifying');
+        } else {
+            $key = 'error';
+            $message = __('payment.failed');
+        }
+
         if ($request->user() && ($request->user()->id === $order->user_id || $request->user()->isAdmin())) {
-            return redirect()->route('orders.show', $order)->with($order->status === 'paid' ? 'status' : 'error', $message);
+            return redirect()->route('orders.show', $order)->with($key, $message);
         }
 
         return redirect()->route('login')->with('status', $message);

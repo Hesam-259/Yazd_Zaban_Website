@@ -63,7 +63,8 @@ Route::get('/certificates/{code}', [CertificateController::class, 'show'])->name
 Route::get('/certificates/{code}/print', [CertificateController::class, 'print'])->middleware('auth')->name('certificates.print');
 
 Route::post('/newsletter/subscribe', [NewsletterController::class, 'subscribe'])->middleware('throttle:10,1')->name('newsletter.subscribe');
-Route::get('/newsletter/unsubscribe/{token}', [NewsletterController::class, 'unsubscribe'])->name('newsletter.unsubscribe');
+Route::get('/newsletter/unsubscribe/{token}', [NewsletterController::class, 'unsubscribeConfirm'])->name('newsletter.unsubscribe');
+Route::post('/newsletter/unsubscribe/{token}', [NewsletterController::class, 'unsubscribe'])->middleware('throttle:20,1')->name('newsletter.unsubscribe.confirm');
 
 Route::get('/sitemap.xml', [SitemapController::class, 'index'])->name('sitemap');
 Route::view('/offline', 'offline')->name('offline');
@@ -105,6 +106,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     Route::get('/exercises', [Student\ExerciseController::class, 'index'])->name('exercises.index');
     Route::get('/exercises/attempts/{attempt}', [Student\ExerciseController::class, 'result'])->name('exercises.result');
     Route::get('/exercises/{exercise:slug}', [Student\ExerciseController::class, 'show'])->name('exercises.show');
+    Route::post('/exercises/{exercise:slug}/start', [Student\ExerciseController::class, 'start'])->middleware('throttle:20,1')->name('exercises.start');
     Route::post('/exercises/{exercise:slug}/submit', [Student\ExerciseController::class, 'submit'])->name('exercises.submit');
 
     // Writing and speaking submissions
@@ -144,7 +146,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     Route::get('/notifications/{id}', [Student\NotificationController::class, 'read'])->name('notifications.read');
 
     Route::get('/messages', [Student\MessageController::class, 'index'])->name('messages.index');
-    Route::post('/messages/start', [Student\MessageController::class, 'start'])->name('messages.start');
+    Route::post('/messages/start', [Student\MessageController::class, 'start'])->middleware('throttle:10,1')->name('messages.start');
     Route::get('/messages/{conversation}', [Student\MessageController::class, 'show'])->name('messages.show');
     Route::post('/messages/{conversation}', [Student\MessageController::class, 'store'])->middleware('throttle:30,1')->name('messages.store');
 
@@ -155,7 +157,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     // Community participation
     Route::post('/community', [CommunityController::class, 'store'])->name('community.store')->middleware('throttle:20,1');
     Route::post('/community/{slug}/reply', [CommunityController::class, 'reply'])->name('community.reply')->middleware('throttle:30,1');
-    Route::post('/community/{slug}/replies/{reply}/answer', [CommunityController::class, 'markAnswer'])->name('community.answer');
+    Route::post('/community/{slug}/replies/{reply}/answer', [CommunityController::class, 'markAnswer'])->middleware('throttle:20,1')->name('community.answer');
     Route::post('/report', [CommunityController::class, 'report'])->middleware('throttle:10,1')->name('report.store');
     Route::post('/blog/{slug}/comments', [BlogInteractionController::class, 'comment'])->name('blog.comment')->middleware('throttle:10,1');
 });

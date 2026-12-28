@@ -114,7 +114,7 @@ return [
 
     'placement' => [
         // minimum percentage => recommended level, highest first
-        'boundaries' => ['C2' => 80, 'C1' => 65, 'B2' => 45, 'B1' => 0],
+        'boundaries' => ['C2' => 85, 'C1' => 70, 'B2' => 50, 'B1' => 30, 'A2' => 15, 'A1' => 0],
     ],
 
     'progress' => [

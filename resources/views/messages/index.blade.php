@@ -21,12 +21,18 @@
         @forelse($conversations as $conversation)
             @php($other = $conversation->student_id === auth()->id() ? $conversation->teacher : $conversation->student)
             <a class="list-item" href="{{ route('messages.show', $conversation) }}" style="color:var(--text)">
-                <div><strong>{{ $other?->name ?? '—' }}</strong> <span class="small muted">{{ $conversation->subject }}</span><div class="small muted">{{ \Illuminate\Support\Str::limit($conversation->messages->last()?->body, 80) }}</div></div>
-                <span class="small muted">{{ locale_date($conversation->updated_at, 'Y-m-d H:i') }}</span>
+                <div>
+                    <strong>{{ $other?->name ?? '—' }}</strong>
+                    <span class="small muted">{{ $conversation->subject }}</span>
+                    @if(($conversation->unread_count ?? 0) > 0)<span class="badge badge-warn">{{ display_number($conversation->unread_count) }}</span>@endif
+                    <div class="small muted">{{ \Illuminate\Support\Str::limit($conversation->latestMessage?->body, 80) }}</div>
+                </div>
+                <span class="small muted">{{ locale_date($conversation->last_message_at ?? $conversation->updated_at, 'Y-m-d H:i') }}</span>
             </a>
         @empty
             <p class="small muted">{{ __('No items yet.') }}</p>
         @endforelse
     </div>
+    {{ $conversations->links() }}
 </section>
 @endsection

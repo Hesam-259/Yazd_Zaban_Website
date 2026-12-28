@@ -331,8 +331,13 @@ class FinalReleaseTest extends TestCase
         $q = Question::create(['exercise_id' => $exercise->id, 'type' => 'fill_blank', 'question' => 'I ___ a student.', 'correct_answer' => 'am', 'points' => 1, 'position' => 1]);
 
         $this->actingAs($this->student)->get(route('exercises.show', $exercise->slug))->assertOk();
+        $this->assertDatabaseCount('exercise_attempts', 0);
+        $this->actingAs($this->student)->post(route('exercises.start', $exercise->slug))->assertRedirect(route('exercises.show', $exercise->slug));
         $attempt = ExerciseAttempt::where('exercise_id', $exercise->id)->where('user_id', $this->student->id)->firstOrFail();
         $this->assertSame('in_progress', $attempt->status);
+        // Refresh resumes the same attempt and does not create a second one.
+        $this->actingAs($this->student)->get(route('exercises.show', $exercise->slug))->assertOk();
+        $this->assertDatabaseCount('exercise_attempts', 1);
 
         $this->actingAs($this->student)->post(route('exercises.submit', $exercise->slug), ['attempt_id' => $attempt->id, 'answers' => [999999 => 'x']])
             ->assertSessionHasErrors('answers');

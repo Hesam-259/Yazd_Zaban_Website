@@ -89,13 +89,14 @@ All database amounts are in Toman. `ZarinpalGateway` converts to Rial (x10) for 
 - Only `pending` orders are payable. Paid, refunded, cancelled and expired orders cannot be restarted. A 100%-coupon (zero-value) order checks status and expiry before activation.
 - Only one active payment attempt is allowed per order. Callback verification calls the provider outside locked database transactions, then re-checks the attempt, order, booking, expiry and capacity before activation.
 - A late successful callback for an expired or cancelled order is stored as `reconciliation_required`. The item is not activated. Administrators get a notification and must check the payment in the gateway panel and return the money manually. Review these payments on the admin order page.
+- While a payment is `verifying`, expiry and booking cancellation leave that attempt open. If the provider succeeds but the order changed at the same time, the payment is stored as `reconciliation_required` with its reference and the order stays cancelled. The customer order page shows the review state and does not offer a new pay button.
 - Refund money is returned manually in the gateway panel. Update the refund status in the admin panel through the allowed states: `requested -> approved -> processing -> processed` (reject at `requested`/`approved`, fail at `processing`). Processed refunds cannot move backwards. Partial refunds keep access; full processed refunds revoke enrollment and certificates.
 - Cancelling an unpaid booking cancels its order and open payment attempts and releases the seat, coupon reservation and waitlist hold. Paid booking cancellation creates a refund request.
 - Course completion requires all lessons and, if enabled, a fully graded exercise attempt with at least 60%. Pending manual attempts do not count.
 
 ## 4.3 Private files and OTP/registration policy
 
-- Paid resource files and protected lesson attachments live on the private `local` disk. Migration `2026_01_01_001200_privatize_protected_files` copies legacy public files to `storage/app/private/...`, keeps the public originals as backup and writes a report to the log (`media.privatize_report`, `media.privatize_missing`, `media.privatize_failed`). Check the log after deployment, verify the private copies, then remove legacy public paid files manually. Check that the web server serves nothing directly from `storage/app`.
+- Paid resource files and protected lesson attachments live on the private `local` disk. Migrations `2026_01_01_001200_privatize_protected_files` and `2026_01_01_001400_remove_legacy_public_protected_files` copy legacy public files to `storage/app/private/...`, compare SHA-256 hashes and delete each public original only after a verified match. The pass is repeatable. Conflicts, missing files, skipped paths and failures are logged (`media.privatize_report`, `media.privatize_hash_conflict`, `media.privatize_missing`, `media.privatize_skipped_path`, `media.privatize_failed`). Check the log after deployment; resolve conflicts manually. Check that the web server serves nothing directly from `storage/app`.
 - Paid resource detail pages show only teaser text to unauthorized visitors. Admin resource forms now include a course selector; paid resources without a course are admin-only.
 - The media library stores images on the public disk by default, and audio/video/documents on the private disk. Choose visibility explicitly on upload.
 - OTP codes are hashed, consumed atomically and never returned in production. `OTP_DEV_CODE` is ignored in production. The hourly send quota is not reset by a successful login. `registration_open=0` blocks new accounts after OTP proof but allows existing users to log in.
@@ -129,7 +130,7 @@ php artisan view:cache
 ## 7. Security checklist
 
 - `APP_DEBUG=false` and `APP_ENV=production`.
-- Run `php artisan migrate --force` before the first request after upload. Check `storage/logs/laravel.log` for the media privatize report.
+- Run `php artisan migrate --force` before the first request after upload. Check `storage/logs/laravel.log` for the media privatize report and any integrity failure. Migrations `001100`, `001300` and `001500` add or enforce integrity constraints; take a database backup first.
 - Ensure `storage/app/private` (the private local disk) is writable by PHP and is not inside the public document root.
 - Keep `X-Public-Cache`, `X-Private-Response` and security headers enabled; check them on the live site.
 - No `OTP_DEV_CODE`, `SMS_DRIVER=array` or `PAYMENT_GATEWAY=test` in `.env`.
@@ -145,5 +146,5 @@ php artisan view:cache
 - Certificates are HTML pages with print styles. There is no PDF generator. The student or admin uses the browser print dialog to save a PDF.
 - No automated browser tests were run in the build environment. Verify the theme switch, media player, mobile menu, PWA logout/account switch and offline behavior once on the real host.
 - No real SMS, payment or email flow was tested against live provider accounts. Zarinpal sandbox, Kavenegar and SMTP were not run here. Those flows need real credentials and a sandbox or small live check after setup.
-- MySQL/MariaDB was not installed in the build environment. Run `php artisan migrate --force` and a small concurrency check on a staging copy of the production database before launch. The migration that adds foreign keys skips a constraint and logs a warning when orphan rows exist; resolve orphans manually.
+- MySQL/MariaDB was not installed in the build environment. Run `php artisan migrate --force` and a small concurrency check on a staging copy of the production database before launch. The final integrity migrations fail loudly and stop deployment when orphan rows or a foreign-key failure exist; resolve the listed rows, then run `php artisan migrate --force` again. Do not delete real data without a backup.
 - The scheduler and queue need cron. Without cron, scheduled tasks do not run.

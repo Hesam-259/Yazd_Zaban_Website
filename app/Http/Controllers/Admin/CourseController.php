@@ -7,6 +7,7 @@ use App\Models\Category;
 use App\Models\Certificate;
 use App\Models\Chapter;
 use App\Models\Course;
+use App\Models\Exercise;
 use App\Models\ExerciseAttempt;
 use App\Models\LearningResource;
 use App\Models\Lesson;
@@ -17,6 +18,7 @@ use App\Models\Submission;
 use App\Models\User;
 use App\Services\AuditService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
@@ -75,25 +77,34 @@ class CourseController extends Controller
 
     public function destroy(Course $course)
     {
-        $hasHistory = $course->enrollments()->exists()
-            || Order::query()->where('orderable_type', Course::class)->where('orderable_id', $course->id)->exists()
-            || Payment::query()->whereHas('order', fn ($q) => $q->where('orderable_type', Course::class)->where('orderable_id', $course->id))->exists()
-            || Submission::query()->where('course_id', $course->id)->exists()
-            || ExerciseAttempt::query()->whereHas('exercise', fn ($q) => $q->where('course_id', $course->id))->exists()
-            || Certificate::query()->where('course_id', $course->id)->exists()
-            || LearningResource::query()->where('course_id', $course->id)->exists()
-            || LessonProgress::query()->where('course_id', $course->id)->exists();
+        $archived = DB::transaction(function () use ($course) {
+            $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $hasHistory = $locked->enrollments()->exists()
+                || Order::query()->where('orderable_type', Course::class)->where('orderable_id', $locked->id)->exists()
+                || Payment::query()->whereHas('order', fn ($q) => $q->where('orderable_type', Course::class)->where('orderable_id', $locked->id))->exists()
+                || Submission::query()->where('course_id', $locked->id)->exists()
+                || ExerciseAttempt::query()->whereHas('exercise', fn ($q) => $q->where('course_id', $locked->id))->exists()
+                || Certificate::query()->where('course_id', $locked->id)->exists()
+                || LearningResource::query()->where('course_id', $locked->id)->exists()
+                || LessonProgress::query()->where('course_id', $locked->id)->exists();
 
-        if ($hasHistory) {
-            $course->update(['status' => 'archived']);
-            AuditService::log('admin.courses.archive', $course);
+            if ($hasHistory) {
+                $locked->update(['status' => 'archived']);
+                AuditService::log('admin.courses.archive', $locked);
 
-            return redirect()->route('admin.courses.index')->with('status', __('This course has enrollments, orders or learning history. It was archived instead of deleted.'));
-        }
-        AuditService::log('admin.courses.delete', $course);
-        $course->delete();
+                return true;
+            }
+            AuditService::log('admin.courses.delete', $locked);
+            $locked->delete();
 
-        return redirect()->route('admin.courses.index')->with('status', __('Saved.'));
+            return false;
+        });
+
+        $message = $archived
+            ? __('This course has enrollments, orders or learning history. It was archived instead of deleted.')
+            : __('Saved.');
+
+        return redirect()->route('admin.courses.index')->with('status', $message);
     }
 
     public function content(Course $course)
@@ -125,10 +136,26 @@ class CourseController extends Controller
     public function destroyChapter(Course $course, Chapter $chapter)
     {
         abort_unless($chapter->course_id === $course->id, 404);
+        if ($this->chapterHasLearningHistory($chapter)) {
+            return back()->withErrors(['record' => __('This chapter has learner progress or graded work and cannot be deleted.')]);
+        }
         AuditService::log('admin.chapters.delete', $chapter);
         $chapter->delete();
 
         return back()->with('status', __('Saved.'));
+    }
+
+    private function chapterHasLearningHistory(Chapter $chapter): bool
+    {
+        $lessonIds = Lesson::query()->where('chapter_id', $chapter->id)->pluck('id');
+        if ($lessonIds->isEmpty()) {
+            return false;
+        }
+        $exerciseIds = Exercise::query()->whereIn('lesson_id', $lessonIds)->pluck('id');
+
+        return LessonProgress::query()->whereIn('lesson_id', $lessonIds)->exists()
+            || ExerciseAttempt::query()->whereIn('exercise_id', $exerciseIds)->exists()
+            || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists();
     }
 
     public function moveChapter(Course $course, Chapter $chapter, string $direction)
@@ -191,6 +218,13 @@ class CourseController extends Controller
     public function destroyLesson(Course $course, Lesson $lesson)
     {
         abort_unless($lesson->course_id === $course->id, 404);
+        $exerciseIds = Exercise::query()->where('lesson_id', $lesson->id)->pluck('id');
+        $hasHistory = LessonProgress::query()->where('lesson_id', $lesson->id)->exists()
+            || ExerciseAttempt::query()->whereIn('exercise_id', $exerciseIds)->exists()
+            || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists();
+        if ($hasHistory) {
+            return back()->withErrors(['record' => __('This lesson has learner progress or graded work and cannot be deleted.')]);
+        }
         AuditService::log('admin.lessons.delete', $lesson);
         $lesson->delete();
         $course->update(['duration_minutes' => (int) $course->lessons()->sum('duration_minutes')]);
@@ -222,8 +256,8 @@ class CourseController extends Controller
             'subtitle' => ['nullable', 'string', 'max:255'],
             'description' => ['required', 'string', 'max:50000'],
             'level' => ['required', 'in:'.implode(',', Course::LEVELS)],
-            'category_id' => ['nullable', 'exists:categories,id'],
-            'teacher_id' => ['nullable', 'exists:users,id'],
+            'category_id' => ['nullable', Rule::exists('categories', 'id')->where(fn ($q) => $q->where('type', 'course'))],
+            'teacher_id' => ['nullable', Rule::exists('users', 'id')->where(fn ($q) => $q->where('role', 'teacher')->where(fn ($x) => $x->where('is_active', true)->orWhere('id', $course?->teacher_id)))],
             'price' => ['required', 'integer', 'min:0'],
             'sale_price' => ['nullable', 'integer', 'min:0'],
             'thumbnail' => ['nullable', 'string', 'max:500'],

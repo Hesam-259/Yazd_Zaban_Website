@@ -12,6 +12,7 @@ use App\Models\DiscussionSession;
 use App\Models\Message;
 use App\Models\User;
 use App\Services\NotificationService;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 
 class MessageController extends Controller
@@ -25,10 +26,11 @@ class MessageController extends Controller
         }
         $userId = $request->user()->id;
         $conversations = Conversation::query()
-            ->where('student_id', $userId)->orWhere('teacher_id', $userId)
-            ->with(['student', 'teacher', 'messages'])
+            ->where(fn ($q) => $q->where('student_id', $userId)->orWhere('teacher_id', $userId))
+            ->with(['student', 'teacher', 'latestMessage'])
+            ->withCount(['messages as unread_count' => fn ($q) => $q->where('sender_id', '!=', $userId)->whereNull('read_at')])
             ->orderByDesc('last_message_at')
-            ->get();
+            ->paginate(15);
         $teachers = $request->user()->isStudent() ? $this->allowedTeachersForStudent($request->user()) : collect();
 
         return view('messages.index', ['conversations' => $conversations, 'teachers' => $teachers]);
@@ -41,8 +43,12 @@ class MessageController extends Controller
         }
         abort_unless($conversation->involves($request->user()->id) || $request->user()->isAdmin(), 403);
         $conversation->messages()->where('sender_id', '!=', $request->user()->id)->whereNull('read_at')->update(['read_at' => now()]);
+        $messages = $conversation->messages()->with('sender')->paginate(30)->withQueryString();
 
-        return view('messages.show', ['conversation' => $conversation->load(['student', 'teacher', 'messages.sender'])]);
+        return view('messages.show', [
+            'conversation' => $conversation->load(['student', 'teacher']),
+            'messages' => $messages,
+        ]);
     }
 
     public function start(Request $request)
@@ -60,10 +66,14 @@ class MessageController extends Controller
         $teacher = User::query()->where('id', $data['teacher_id'])->where('role', 'teacher')->where('is_active', true)->firstOrFail();
         abort_unless($this->studentMayMessage($user, $teacher), 403);
 
-        $conversation = Conversation::query()->firstOrCreate(
-            ['student_id' => $user->id, 'teacher_id' => $teacher->id],
-            ['subject' => $data['subject'] ?? null],
-        );
+        try {
+            $conversation = Conversation::query()->firstOrCreate(
+                ['student_id' => $user->id, 'teacher_id' => $teacher->id],
+                ['subject' => $data['subject'] ?? null],
+            );
+        } catch (QueryException) {
+            $conversation = Conversation::query()->where('student_id', $user->id)->where('teacher_id', $teacher->id)->firstOrFail();
+        }
         if (! empty($data['body'])) {
             $this->postMessage($conversation, $user, $data['body']);
         }
@@ -77,6 +87,11 @@ class MessageController extends Controller
             abort(404);
         }
         abort_unless($conversation->involves($request->user()->id), 403);
+        $teacher = $conversation->teacher;
+        abort_unless($teacher && $teacher->is_active && $teacher->isTeacher(), 403);
+        if ($request->user()->isStudent()) {
+            abort_unless($this->studentMayMessage($request->user(), $teacher), 403);
+        }
         $data = $request->validate(['body' => ['required', 'string', 'max:5000']]);
         $this->postMessage($conversation, $request->user(), $data['body']);
 

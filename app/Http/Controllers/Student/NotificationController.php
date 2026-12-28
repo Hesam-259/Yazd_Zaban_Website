@@ -19,7 +19,20 @@ class NotificationController extends Controller
         $notification = $request->user()->notifications()->where('id', $id)->firstOrFail();
         $notification->markAsRead();
 
-        return redirect()->to($notification->data['url'] ?? route('notifications.index'));
+        $url = $notification->data['url'] ?? null;
+        $safeUrl = route('notifications.index');
+        if (is_string($url) && $url !== '') {
+            $parts = parse_url($url);
+            $host = $parts['host'] ?? null;
+            $scheme = $parts['scheme'] ?? null;
+            if ($host === null && $scheme === null && str_starts_with($url, '/') && ! str_starts_with($url, '//')) {
+                $safeUrl = $url;
+            } elseif ($host !== null && $host === $request->getHost() && in_array($scheme, ['http', 'https'], true)) {
+                $safeUrl = $url;
+            }
+        }
+
+        return redirect()->to($safeUrl);
     }
 
     public function readAll(Request $request)

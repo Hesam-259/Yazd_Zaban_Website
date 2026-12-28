@@ -78,7 +78,7 @@ class ArticleController extends CrudController
             'title' => ['required', 'string', 'max:200'],
             'slug' => ['nullable', 'string', 'max:200', 'regex:/^[a-z0-9-]+$/', Rule::unique('articles', 'slug')->ignore($record?->id)],
             'author_id' => ['nullable', 'exists:users,id'],
-            'category_id' => ['nullable', 'exists:categories,id'],
+            'category_id' => ['nullable', Rule::exists('categories', 'id')->where(fn ($q) => $q->where('type', 'blog'))],
             'excerpt' => ['nullable', 'string', 'max:500'],
             'body' => ['required', 'string', 'max:100000'],
             'cover_image' => ['nullable', 'string', 'max:500'],

@@ -10,6 +10,7 @@ use App\Models\SessionRecord;
 use App\Models\User;
 use App\Services\NotificationService;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 class SessionController extends Controller
 {
@@ -25,9 +26,16 @@ class SessionController extends Controller
         abort_unless($session->teacher_id === $request->user()->id || $request->user()->isAdmin(), 403);
         $registrations = DiscussionRegistration::query()->where('discussion_session_id', $session->id)->whereIn('status', ['confirmed', 'attended'])->with('user')->get();
         $records = SessionRecord::query()->where('discussion_session_id', $session->id)->get()->keyBy('user_id');
-        $exercises = Exercise::query()->where('is_published', true)->where(function ($q) use ($session) {
-            $q->where('level', $session->level)->orWhereNull('course_id');
-        })->limit(50)->get();
+        $user = $request->user();
+        $exercises = Exercise::query()->where('is_published', true)
+            ->where('level', $session->level)
+            ->where(function ($q) use ($user) {
+                $q->whereHas('course', fn ($c) => $c->where('teacher_id', $user->id))
+                    ->orWhere(fn ($x) => $x->whereNull('course_id')->where('created_by', $user->id));
+                if ($user->isAdmin()) {
+                    $q->orWhereNotNull('id');
+                }
+            })->limit(50)->get();
 
         return view('teacher.session', ['session' => $session, 'registrations' => $registrations, 'records' => $records, 'exercises' => $exercises]);
     }
@@ -41,11 +49,27 @@ class SessionController extends Controller
             'summary' => ['nullable', 'string', 'max:3000'],
             'public_feedback' => ['nullable', 'string', 'max:3000'],
             'common_mistakes' => ['nullable', 'string', 'max:3000'],
-            'follow_up_exercise_id' => ['nullable', 'integer', 'exists:exercises,id'],
+            'follow_up_exercise_id' => ['nullable', 'integer'],
             'private_notes' => ['nullable', 'string', 'max:3000'],
         ]);
         $registered = DiscussionRegistration::query()->where('discussion_session_id', $session->id)->where('user_id', $data['user_id'])->whereIn('status', ['confirmed', 'attended'])->exists();
         abort_unless($registered, 422, 'This user is not registered for the session.');
+
+        if (! empty($data['follow_up_exercise_id'])) {
+            if (! feature_enabled('courses')) {
+                throw ValidationException::withMessages(['follow_up_exercise_id' => __('Exercises are not available.')]);
+            }
+            $exercise = Exercise::query()->where('is_published', true)->with('course')->find($data['follow_up_exercise_id']);
+            $user = $request->user();
+            $owns = $exercise && (
+                $user->isAdmin()
+                || ($exercise->course && (int) $exercise->course->teacher_id === (int) $user->id)
+                || (! $exercise->course_id && (int) $exercise->created_by === (int) $user->id)
+            );
+            if (! $owns || $exercise->level !== $session->level) {
+                throw ValidationException::withMessages(['follow_up_exercise_id' => __('Select a published exercise that you own and that matches this session level.')]);
+            }
+        }
 
         $record = SessionRecord::query()->updateOrCreate(
             ['discussion_session_id' => $session->id, 'user_id' => $data['user_id']],

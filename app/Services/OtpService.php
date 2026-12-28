@@ -16,7 +16,10 @@ class OtpService
 
     public function normalizePhone(string $phone): string
     {
-        $digits = preg_replace('/[^0-9]/', '', strtr($phone, ['۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4', '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9']));
+        $digits = preg_replace('/[^0-9]/', '', strtr($phone, [
+            '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4', '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
+            '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4', '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
+        ]));
         if (str_starts_with($digits, '0098')) {
             $digits = '0'.substr($digits, 4);
         } elseif (str_starts_with($digits, '98') && strlen($digits) === 12) {
@@ -50,15 +53,15 @@ class OtpService
         $perHour = (int) config('yazd.otp.sends_per_hour', 5);
         $perIp = (int) config('yazd.otp.send_ip_per_hour', 20);
 
-        if (RateLimiter::tooManyAttempts($sendKey, $perHour)) {
-            throw new OtpException(__('auth.too_many_requests'), 429);
-        }
-        if ($ipKey && RateLimiter::tooManyAttempts($ipKey, $perIp)) {
-            throw new OtpException(__('auth.too_many_requests'), 429);
-        }
+        $send = function () use ($phone, $purpose, $ip, $sendKey, $ipKey, $perHour, $perIp) {
+            // Recheck limits inside the lock. Concurrent requests cannot all pass the earlier check.
+            if (RateLimiter::tooManyAttempts($sendKey, $perHour)) {
+                throw new OtpException(__('auth.too_many_requests'), 429);
+            }
+            if ($ipKey && RateLimiter::tooManyAttempts($ipKey, $perIp)) {
+                throw new OtpException(__('auth.too_many_requests'), 429);
+            }
 
-        // Lock per phone so two concurrent requests cannot both pass the cooldown check.
-        Cache::lock('otp-send-lock:'.$phone, 15)->block(5, function () use ($phone, $purpose, $ip, $sendKey, $ipKey) {
             $latest = OtpCode::query()->where('phone', $phone)->where('purpose', $purpose)->latest('id')->first();
             $cooldown = (int) config('yazd.otp.resend_cooldown_seconds', 60);
             if ($latest && ! $latest->consumed_at && $latest->created_at->gt(now()->subSeconds($cooldown))) {
@@ -70,12 +73,14 @@ class OtpService
             $code = $dev ? (string) config('yazd.otp.dev_code') : str_pad((string) random_int(0, 10 ** $length - 1), $length, '0', STR_PAD_LEFT);
 
             if (! $dev) {
-                // Send first so a provider failure does not create a usable code.
+                // Send first so a provider failure does not create a usable code or consume quota.
                 $this->sms->send($phone, __('auth.otp_sms', ['code' => $code, 'minutes' => (int) ceil(config('yazd.otp.ttl_seconds') / 60)]));
             }
 
             DB::transaction(function () use ($phone, $purpose, $code, $ip) {
-                OtpCode::query()->where('phone', $phone)->where('purpose', $purpose)->whereNull('consumed_at')->update(['consumed_at' => now()]);
+                // Lock the phone row range so two purposes cannot race into two active codes.
+                OtpCode::query()->where('phone', $phone)->whereNull('consumed_at')->lockForUpdate()->get();
+                OtpCode::query()->where('phone', $phone)->whereNull('consumed_at')->update(['consumed_at' => now()]);
                 OtpCode::create([
                     'phone' => $phone,
                     'purpose' => $purpose,
@@ -90,7 +95,16 @@ class OtpService
             if ($ipKey) {
                 RateLimiter::hit($ipKey, 3600);
             }
-        });
+        };
+
+        // Fixed lock order: shared IP lock first, then the phone lock.
+        if ($ipKey) {
+            Cache::lock('otp-send-lock-ip:'.$ip, 15)->block(5, function () use ($phone, $send) {
+                Cache::lock('otp-send-lock:'.$phone, 15)->block(5, $send);
+            });
+        } else {
+            Cache::lock('otp-send-lock:'.$phone, 15)->block(5, $send);
+        }
     }
 
     /** Verify and consume an OTP atomically. Verification limits are never cleared on success. */

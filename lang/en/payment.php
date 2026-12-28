@@ -13,5 +13,10 @@ return [
     'already_paid' => 'This order is already paid.',
     'invalid_callback' => 'The payment callback data is not valid.',
     'paid' => 'Payment verified successfully.',
-    'failed' => 'The payment failed. No charge was kept.',
+    'failed' => 'The payment was not completed.',
+    'verifying' => 'Payment verification is in progress. Refresh this page in a moment. Do not pay again.',
+    'reconciliation_required' => 'The payment provider confirmed this payment, but the order needs manual review. Do not submit another payment for this order. Support will contact you or review your request.',
+    'reconciliation_title' => 'Payment confirmed — review required',
+    'reconciliation_body' => 'The payment provider confirmed your payment. The order could not be completed automatically, for example because it expired or was cancelled during verification. Do not pay again for this order. Keep this reference and contact support for reconciliation.',
+    'reconciliation_support' => 'Contact support',
 ];

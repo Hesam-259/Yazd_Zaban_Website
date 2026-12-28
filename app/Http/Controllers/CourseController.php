@@ -79,13 +79,17 @@ class CourseController extends Controller
         if (! feature_enabled('courses')) {
             abort(404);
         }
-        $course = Course::published()->where('slug', $slug)
+        $course = Course::where('slug', $slug)
             ->with(['teacher', 'category', 'chapters.lessons', 'lessons'])
             ->withCount(['enrollments as students_count' => fn ($q) => $q->where('status', 'active')])
             ->firstOrFail();
 
         $user = $request->user();
         $hasAccess = $this->enrollments->hasAccess($user, $course);
+        $canPreview = $user && ($user->isAdmin() || ($user->isTeacher() && (int) $course->teacher_id === (int) $user->id));
+        // Archived courses are hidden from the public, but existing entitled users keep access.
+        // Draft courses stay hidden from learners.
+        abort_unless($course->isPublished() || $canPreview || ($course->status === 'archived' && $hasAccess), 404);
         $progressMap = $user
             ? LessonProgress::query()->where('user_id', $user->id)->where('course_id', $course->id)->get()->keyBy('lesson_id')
             : collect();

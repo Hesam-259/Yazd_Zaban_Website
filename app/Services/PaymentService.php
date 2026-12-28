@@ -415,7 +415,7 @@ class PaymentService
                 return ['done' => true, 'order' => $order, 'payment_id' => $locked->id];
             }
             if ($locked->status === 'verifying' && $locked->updated_at && $locked->updated_at->gt(now()->subMinutes(2))) {
-                throw new PaymentException(__('Payment verification is already in progress.'));
+                return ['done' => true, 'order' => $order, 'payment_id' => $locked->id];
             }
 
             $previous = $locked->status;
@@ -447,11 +447,14 @@ class PaymentService
             $payment = Payment::query()->lockForUpdate()->findOrFail($paymentId);
             $order = Order::query()->lockForUpdate()->findOrFail($payment->order_id);
 
-            if ($payment->status !== 'verifying') {
+            if ($payment->status === 'verified' || ($payment->status === 'reconciliation_required' && $payment->verified_at)) {
                 return ['order' => $order, 'notify_user' => false, 'promote' => false];
             }
 
             if (! $result->success) {
+                if ($payment->status !== 'verifying') {
+                    return ['order' => $order, 'notify_user' => false, 'promote' => false];
+                }
                 $payment->update(['status' => 'failed', 'payload' => $result->raw ?: ['callback' => $callback]]);
 
                 $otherActive = Payment::query()
@@ -470,6 +473,21 @@ class PaymentService
                 }
 
                 return ['order' => $order->refresh(), 'notify_user' => false, 'promote' => $promote];
+            }
+
+            // Verification may have finished after a concurrent cancel/expire changed the
+            // attempt state. A successful gateway result must still be stored as evidence.
+            if ($payment->status !== 'verifying') {
+                $changedTo = (string) $payment->status;
+                $payment->update([
+                    'status' => 'reconciliation_required',
+                    'reference_id' => $result->reference,
+                    'verified_at' => now(),
+                    'payload' => ['result' => $result->raw, 'reason' => 'state_changed_during_verification', 'previous_status' => $changedTo],
+                ]);
+                Log::warning('payment.reconciliation_required', ['order_id' => $order->id, 'payment_id' => $payment->id, 'reason' => 'state_changed_during_verification']);
+
+                return ['order' => $order->refresh(), 'notify_user' => false, 'notify_admin' => true, 'promote' => true, 'reason' => 'state_changed_during_verification'];
             }
 
             $eligibility = $this->evaluateActivation($order);
@@ -556,8 +574,10 @@ class PaymentService
                 return ['order' => $locked, 'changed' => false];
             }
             $locked->update(['status' => 'cancelled']);
+            // Do not cancel a payment that is currently being verified with the gateway.
+            // Its callback must be able to store the gateway result (or reconciliation).
             Payment::query()->where('order_id', $locked->id)
-                ->whereIn('status', ['initializing', 'initiated', 'verifying'])
+                ->whereIn('status', ['initializing', 'initiated'])
                 ->update(['status' => 'cancelled']);
             $this->releaseReservations($locked);
 

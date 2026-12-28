@@ -62,7 +62,6 @@ class ExerciseController extends Controller
         $attempt = null;
         $expired = false;
 
-        $latest = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)->latest('id')->first();
         $inProgress = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
             ->where('status', 'in_progress')->latest('id')->first();
 
@@ -73,15 +72,9 @@ class ExerciseController extends Controller
             } else {
                 $attempt = $inProgress;
             }
-        } elseif ((int) $exercise->time_limit_minutes > 0) {
-            $hasSubmitted = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
-                ->whereNotIn('status', ['in_progress', 'expired'])->exists();
-            if (! $hasSubmitted || $request->boolean('new')) {
-                $attempt = $this->exercises->startAttempt($user, $exercise);
-            }
-        } elseif ($exercise->randomized) {
-            $attempt = $this->exercises->startAttempt($user, $exercise);
         }
+        // GET never creates an attempt. Starting a new attempt requires an explicit POST.
+        $needsStart = ! $attempt && ! $expired && ((int) $exercise->time_limit_minutes > 0 || $exercise->randomized);
 
         $questions = $exercise->questions()->get();
         $order = $attempt?->question_order;
@@ -98,7 +91,20 @@ class ExerciseController extends Controller
             'attempts' => $attempts,
             'attempt' => $attempt,
             'expired' => $expired,
+            'needsStart' => $needsStart,
         ]);
+    }
+
+    public function start(Request $request, Exercise $exercise)
+    {
+        if (! feature_enabled('courses')) {
+            abort(404);
+        }
+        abort_unless($this->enrollments->canAccessExercise($request->user(), $exercise), 404);
+
+        $attempt = $this->exercises->startAttempt($request->user(), $exercise);
+
+        return redirect()->route('exercises.show', $exercise->slug)->with('status', __('Saved.'))->with('started_attempt', $attempt->id);
     }
 
     public function submit(Request $request, Exercise $exercise)

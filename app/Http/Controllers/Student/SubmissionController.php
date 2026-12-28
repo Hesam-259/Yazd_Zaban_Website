@@ -90,15 +90,29 @@ class SubmissionController extends Controller
         return null;
     }
 
+    private function canReview($user, Submission $submission): bool
+    {
+        if (! $user || ! $user->is_active) {
+            return false;
+        }
+        if ($user->isAdmin()) {
+            return true;
+        }
+        if (! $user->isTeacher()) {
+            return false;
+        }
+        $course = $submission->course ?? $submission->exercise?->course;
+        if ($course && (int) $course->teacher_id === (int) $user->id) {
+            return true;
+        }
+
+        return ! $course && $submission->exercise && (int) $submission->exercise->created_by === (int) $user->id;
+    }
+
     public function show(Request $request, Submission $submission)
     {
         $user = $request->user();
-        $isTeacher = $user->isTeacher() && (
-            ($submission->course && $submission->course->teacher_id === $user->id)
-            || $submission->exercise?->course?->teacher_id === $user->id
-            || $user->hasRole('admin')
-        );
-        abort_unless($submission->user_id === $user->id || $isTeacher || $user->isAdmin(), 403);
+        abort_unless($submission->user_id === $user->id || $this->canReview($user, $submission), 403);
 
         return view('student.submissions.show', ['submission' => $submission->load(['exercise', 'grader', 'user', 'course'])]);
     }
@@ -106,11 +120,7 @@ class SubmissionController extends Controller
     public function audio(Request $request, Submission $submission)
     {
         $user = $request->user();
-        $allowed = $submission->user_id === $user->id || $user->isAdmin()
-            || ($user->isTeacher() && (
-                ($submission->course && $submission->course->teacher_id === $user->id)
-                || $submission->exercise?->course?->teacher_id === $user->id
-            ));
+        $allowed = $submission->user_id === $user->id || $this->canReview($user, $submission);
         abort_unless($allowed, 403);
         abort_unless($submission->audio_path && ! str_contains($submission->audio_path, '..'), 404);
         abort_unless(Storage::disk('local')->exists($submission->audio_path), 404);

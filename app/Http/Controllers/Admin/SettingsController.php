@@ -79,17 +79,24 @@ class SettingsController extends Controller
         if ($request->filled('placement_boundaries')) {
             $decoded = json_decode((string) $validated['placement_boundaries'], true);
             $levels = config('yazd.levels');
-            $valid = is_array($decoded) && $decoded !== [];
+            $valid = is_array($decoded) && count($decoded) === count($levels);
             if ($valid) {
-                foreach ($decoded as $level => $min) {
-                    if (! is_string($level) || ! in_array($level, $levels, true) || ! is_numeric($min) || (float) $min < 0 || (float) $min > 100) {
+                $previous = null;
+                foreach ($levels as $level) {
+                    if (! array_key_exists($level, $decoded) || ! is_numeric($decoded[$level]) || (float) $decoded[$level] < 0 || (float) $decoded[$level] > 100) {
                         $valid = false;
                         break;
                     }
+                    $current = (float) $decoded[$level];
+                    if ($previous !== null && $current < $previous) {
+                        $valid = false;
+                        break;
+                    }
+                    $previous = $current;
                 }
             }
             if (! $valid) {
-                return back()->withInput()->withErrors(['placement_boundaries' => __('Must be a JSON object of valid level => minimum percent (0 to 100).')]);
+                return back()->withInput()->withErrors(['placement_boundaries' => __('Must be a JSON object with every supported level (A1 to C2) and increasing minimum percentages from 0 to 100.')]);
             }
             arsort($decoded);
             $boundaries = $decoded;

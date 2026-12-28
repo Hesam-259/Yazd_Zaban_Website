@@ -148,6 +148,14 @@ class SchedulingService
     public function updateClassSlot(ClassSlot $slot, array $data, bool $isTeacher): ClassSlot
     {
         return DB::transaction(function () use ($slot, $data, $isTeacher) {
+            // Global lock order: user/teacher rows first, then schedule row, then bookings.
+            $originalTeacherId = (int) ClassSlot::query()->whereKey($slot->id)->value('teacher_id');
+            $targetTeacherId = (int) ($data['teacher_id'] ?? $originalTeacherId);
+            $teacherIds = array_values(array_unique(array_filter([$originalTeacherId, $targetTeacherId])));
+            sort($teacherIds);
+            foreach ($teacherIds as $teacherId) {
+                User::query()->whereKey($teacherId)->lockForUpdate()->first();
+            }
             $locked = ClassSlot::query()->lockForUpdate()->findOrFail($slot->id);
             $occupied = $locked->occupiedCount();
 
@@ -190,6 +198,14 @@ class SchedulingService
     public function updateDiscussionSession(DiscussionSession $session, array $data, bool $enforceAvailability = false, bool $isTeacher = false): DiscussionSession
     {
         return DB::transaction(function () use ($session, $data, $enforceAvailability, $isTeacher) {
+            // Global lock order: user/teacher rows first, then schedule row, then registrations.
+            $originalTeacherId = (int) DiscussionSession::query()->whereKey($session->id)->value('teacher_id');
+            $targetTeacherId = (int) ($data['teacher_id'] ?? $originalTeacherId);
+            $teacherIds = array_values(array_unique(array_filter([$originalTeacherId, $targetTeacherId])));
+            sort($teacherIds);
+            foreach ($teacherIds as $teacherId) {
+                User::query()->whereKey($teacherId)->lockForUpdate()->first();
+            }
             $locked = DiscussionSession::query()->lockForUpdate()->findOrFail($session->id);
             $occupied = $locked->occupiedCount();
 

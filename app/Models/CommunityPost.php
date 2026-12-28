@@ -29,4 +29,13 @@ class CommunityPost extends Model
     {
         return $q->where('status', 'published');
     }
+
+    /** Recalculate the visible reply counter from the source rows. */
+    public function syncRepliesCount(): int
+    {
+        $count = $this->replies()->where('status', 'published')->count();
+        $this->forceFill(['replies_count' => $count])->saveQuietly();
+
+        return $count;
+    }
 }

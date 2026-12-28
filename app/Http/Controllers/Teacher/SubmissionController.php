@@ -4,8 +4,10 @@ namespace App\Http\Controllers\Teacher;
 
 use App\Http\Controllers\Controller;
 use App\Models\Submission;
+use App\Services\AuditService;
 use App\Services\NotificationService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class SubmissionController extends Controller
 {
@@ -15,7 +17,9 @@ class SubmissionController extends Controller
         $courseIds = $teacher->coursesTaught()->pluck('id');
         $query = Submission::query()->with(['user', 'course', 'exercise'])
             ->where(function ($q) use ($courseIds, $teacher) {
-                $q->whereIn('course_id', $courseIds)->orWhereHas('exercise.course', fn ($c) => $c->where('teacher_id', $teacher->id));
+                $q->whereIn('course_id', $courseIds)
+                    ->orWhereHas('exercise.course', fn ($c) => $c->where('teacher_id', $teacher->id))
+                    ->orWhereHas('exercise', fn ($e) => $e->whereNull('course_id')->where('created_by', $teacher->id));
             });
         if (in_array($request->input('status'), ['pending', 'graded'], true)) {
             $query->where('status', $request->input('status'));
@@ -37,7 +41,6 @@ class SubmissionController extends Controller
     public function grade(Request $request, Submission $submission)
     {
         $this->authorizeSubmission($request, $submission);
-        $rubricKeys = implode(',', array_keys(Submission::RUBRIC));
         $rules = [
             'feedback' => ['required', 'string', 'max:5000'],
             'score' => ['required', 'numeric', 'min:0', 'max:100'],
@@ -46,14 +49,34 @@ class SubmissionController extends Controller
             $rules['rubric.'.$key] = ['nullable', 'numeric', 'min:0', 'max:9'];
         }
         $data = $request->validate($rules);
-        $submission->update([
-            'score' => $data['score'],
-            'feedback' => $data['feedback'],
-            'rubric' => $data['rubric'] ?? null,
-            'status' => 'graded',
-            'graded_by' => $request->user()->id,
-            'graded_at' => now(),
-        ]);
+
+        $submission = DB::transaction(function () use ($submission, $data, $request) {
+            $locked = Submission::query()->lockForUpdate()->findOrFail($submission->id);
+            if ($locked->graded_at || $locked->status === 'graded') {
+                DB::table('submission_grade_history')->insert([
+                    'submission_id' => $locked->id,
+                    'graded_by' => $locked->graded_by,
+                    'score' => $locked->score,
+                    'rubric' => $locked->rubric ? json_encode($locked->rubric, JSON_UNESCAPED_UNICODE) : null,
+                    'feedback' => $locked->feedback,
+                    'graded_at' => $locked->graded_at,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+            }
+            $locked->update([
+                'score' => $data['score'],
+                'feedback' => $data['feedback'],
+                'rubric' => $data['rubric'] ?? null,
+                'status' => 'graded',
+                'graded_by' => $request->user()->id,
+                'graded_at' => now(),
+            ]);
+            AuditService::log('submission.grade', $locked, ['score' => $data['score'], 'grader_id' => $request->user()->id]);
+
+            return $locked->refresh();
+        });
+
         app(NotificationService::class)->send(
             $submission->user,
             __('notifications.feedback_title'),
@@ -71,6 +94,8 @@ class SubmissionController extends Controller
             return;
         }
         $course = $submission->course ?? $submission->exercise?->course;
-        abort_unless($course && $course->teacher_id === $user->id, 403);
+        $ownsCourse = $course && (int) $course->teacher_id === (int) $user->id;
+        $ownsStandalone = ! $course && $submission->exercise && (int) $submission->exercise->created_by === (int) $user->id;
+        abort_unless($user->isTeacher() && ($ownsCourse || $ownsStandalone), 403);
     }
 }

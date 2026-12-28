@@ -1,9 +1,11 @@
 /* Yazd Zaban service worker: offline shell and public page cache.
    Positive public-cache policy: a response is cached ONLY when the server explicitly sends
    X-Public-Cache: 1 and does not mark it private. Authenticated/personalized responses are
-   marked X-Private-Response: 1 with Cache-Control: private, no-store and are never cached. */
-const CACHE = 'yz-shell-v3';
-const SHELL = ['/', '/offline', '/css/app.css', '/js/app.js', '/manifest.webmanifest', '/icons/icon-192.png', '/fonts/Vazirmatn-Regular.woff2', '/fonts/Vazirmatn-Bold.woff2'];
+   marked X-Private-Response: 1 with Cache-Control: private, no-store and are never cached.
+   Installation precaches only static assets. The homepage is fetched at runtime and cached
+   only when the server sends the public cache marker. */
+const CACHE = 'yz-shell-v4';
+const SHELL = ['/offline', '/css/app.css', '/js/app.js', '/manifest.webmanifest', '/icons/icon-192.png', '/fonts/Vazirmatn-Regular.woff2', '/fonts/Vazirmatn-Bold.woff2'];
 
 const PUBLIC_PAGES = new Set([
   '/', '/offline', '/about', '/contact', '/faq', '/courses', '/resources', '/blog',
@@ -26,6 +28,12 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'CLEAR_CACHES') {
+    event.waitUntil(caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))));
+  }
 });
 
 function isPrivatePath(pathname) {

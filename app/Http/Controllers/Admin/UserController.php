@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\Admin;
 
+use App\Models\ExerciseAttempt;
+use App\Models\Refund;
 use App\Models\User;
 use App\Services\AuditService;
 use Illuminate\Database\Eloquent\Model;
@@ -128,8 +130,14 @@ class UserController extends CrudController
                 throw new \RuntimeException(__('The last active administrator cannot be deleted.'));
             }
         }
-        if ($record->orders()->exists()) {
-            throw new \RuntimeException(__('This user has orders and cannot be deleted. Deactivate the account instead.'));
+        $hasHistory = $record->orders()->exists()
+            || $record->enrollments()->exists()
+            || $record->certificates()->exists()
+            || $record->submissions()->exists()
+            || ExerciseAttempt::query()->where('user_id', $record->id)->exists()
+            || Refund::query()->where('requested_by', $record->id)->orWhere('processed_by', $record->id)->exists();
+        if ($hasHistory) {
+            throw new \RuntimeException(__('This user has financial, learning or academic history and cannot be deleted. Deactivate the account instead.'));
         }
     }
 

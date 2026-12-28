@@ -32,13 +32,20 @@ class CommunityNewsletterTest extends TestCase
         $this->assertNull($subscriber->unsubscribed_at);
     }
 
-    public function test_unsubscribe_link_works(): void
+    public function test_unsubscribe_link_requires_post_confirmation_and_is_idempotent(): void
     {
         $this->post(route('newsletter.subscribe'), ['email' => 'reader@example.com', 'consent' => '1']);
         $subscriber = NewsletterSubscriber::firstOrFail();
 
-        $this->get(route('newsletter.unsubscribe', $subscriber->token))->assertOk();
+        // GET shows a confirmation page only; link previews cannot unsubscribe.
+        $this->get(route('newsletter.unsubscribe', $subscriber->token))->assertOk()->assertSee('Confirm');
+        $this->assertNull($subscriber->fresh()->unsubscribed_at);
+
+        $this->post(route('newsletter.unsubscribe.confirm', $subscriber->token))->assertOk();
         $this->assertNotNull($subscriber->fresh()->unsubscribed_at);
+        $this->post(route('newsletter.unsubscribe.confirm', $subscriber->token))->assertOk();
+        $this->assertDatabaseHas('newsletter_consents', ['subscriber_id' => $subscriber->id, 'action' => 'subscribed']);
+        $this->assertDatabaseHas('newsletter_consents', ['subscriber_id' => $subscriber->id, 'action' => 'unsubscribed']);
     }
 
     public function test_contact_form_stores_message_and_honeypot_blocks_bots(): void

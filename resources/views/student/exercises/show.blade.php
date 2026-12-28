@@ -19,9 +19,13 @@
         </div>
     @else
         @if($expired)
-            <div class="alert">{{ __('The time limit for your attempt has ended. This attempt cannot be submitted.') }} <a href="{{ route('exercises.show', [$exercise->slug, 'new' => 1]) }}">{{ __('Start a new attempt') }}</a></div>
-        @elseif($exercise->time_limit_minutes && ! $attempt)
-            <div class="alert">{{ __('Start a new attempt to answer this time-limited exercise.') }} <a href="{{ route('exercises.show', [$exercise->slug, 'new' => 1]) }}">{{ __('Start a new attempt') }}</a></div>
+            <div class="alert">{{ __('The time limit for your attempt has ended. This attempt cannot be submitted.') }}
+                <form method="POST" action="{{ route('exercises.start', $exercise->slug) }}" style="margin-top:.6rem">@csrf<button class="btn btn-sm" type="submit">{{ __('Start a new attempt') }}</button></form>
+            </div>
+        @elseif($needsStart)
+            <div class="alert">{{ __('Start a new attempt to answer this exercise.') }}
+                <form method="POST" action="{{ route('exercises.start', $exercise->slug) }}" style="margin-top:.6rem">@csrf<button class="btn btn-sm" type="submit">{{ __('Start a new attempt') }}</button></form>
+            </div>
         @else
         <form method="POST" action="{{ route('exercises.submit', $exercise->slug) }}" class="stack">
             @csrf

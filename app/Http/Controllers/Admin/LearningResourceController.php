@@ -73,7 +73,7 @@ class LearningResourceController extends CrudController
             'slug' => ['nullable', 'string', 'max:200', 'regex:/^[a-z0-9-]+$/', Rule::unique('resources', 'slug')->ignore($record?->id)],
             'type' => ['required', 'in:'.implode(',', array_keys(LearningResource::TYPES))],
             'level' => ['nullable', 'in:'.implode(',', config('yazd.levels'))],
-            'category_id' => ['nullable', 'exists:categories,id'],
+            'category_id' => ['nullable', Rule::exists('categories', 'id')->where(fn ($q) => $q->where('type', 'resource'))],
             'course_id' => ['nullable', 'exists:courses,id'],
             'summary' => ['nullable', 'string', 'max:1000'],
             'body' => ['nullable', 'string', 'max:100000'],

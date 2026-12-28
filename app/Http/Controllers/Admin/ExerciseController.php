@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Models\Course;
 use App\Models\Exercise;
 use App\Models\Lesson;
+use App\Models\Submission;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -111,5 +112,12 @@ class ExerciseController extends CrudController
         $data['created_by'] = $data['created_by'] ?? auth()->id();
 
         return $data;
+    }
+
+    protected function beforeDelete(Model $record): void
+    {
+        if ($record->attempts()->exists() || Submission::query()->where('exercise_id', $record->id)->exists()) {
+            throw new \RuntimeException(__('This exercise has learner attempts or submissions and cannot be deleted.'));
+        }
     }
 }

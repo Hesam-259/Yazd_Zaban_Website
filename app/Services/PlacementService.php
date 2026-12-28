@@ -57,16 +57,26 @@ class PlacementService
         $custom = Setting::get('placement_boundaries');
         if ($custom) {
             $decoded = json_decode($custom, true);
-            if (is_array($decoded) && $decoded) {
-                $levels = config('yazd.levels');
-                $valid = [];
-                foreach ($decoded as $level => $min) {
-                    if (is_string($level) && in_array($level, $levels, true) && is_numeric($min) && (float) $min >= 0 && (float) $min <= 100) {
-                        $valid[$level] = (float) $min;
+            $levels = config('yazd.levels');
+            $valid = is_array($decoded) && count($decoded) === count($levels);
+            if ($valid) {
+                $checked = [];
+                $previous = null;
+                foreach ($levels as $level) {
+                    if (! array_key_exists($level, $decoded) || ! is_numeric($decoded[$level]) || (float) $decoded[$level] < 0 || (float) $decoded[$level] > 100) {
+                        $valid = false;
+                        break;
                     }
+                    $value = (float) $decoded[$level];
+                    if ($previous !== null && $value < $previous) {
+                        $valid = false;
+                        break;
+                    }
+                    $checked[$level] = $value;
+                    $previous = $value;
                 }
                 if ($valid) {
-                    $boundaries = $valid;
+                    $boundaries = $checked;
                 }
             }
         }
@@ -77,7 +87,10 @@ class PlacementService
             }
         }
 
-        return 'B1';
+        // Explicit fallback if a score is below every configured boundary: lowest level.
+        $lowest = array_key_last($boundaries);
+
+        return $lowest !== null ? (string) $lowest : 'B1';
     }
 
     private function normalize(string $value): string

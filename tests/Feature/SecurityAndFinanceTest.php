@@ -466,8 +466,7 @@ class SecurityAndFinanceTest extends TestCase
 
     public function test_teacher_self_booking_outside_availability_is_rejected(): void
     {
-        $start = now()->addDays(2)->startOfHour();
-        $local = $start->copy()->setTimezone('Asia/Tehran');
+        $local = now('Asia/Tehran')->addDays(2)->setTime(8, 0);
         $otherWeekday = ($local->dayOfWeek + 1) % 7;
         TeacherAvailability::create([
             'teacher_id' => $this->teacher->id, 'weekday' => $otherWeekday,
@@ -522,7 +521,8 @@ class SecurityAndFinanceTest extends TestCase
     public function test_service_worker_policy_does_not_cache_private_paths(): void
     {
         $sw = file_get_contents(public_path('sw.js'));
-        $this->assertStringContainsString('yz-shell-v3', $sw);
+        $this->assertStringContainsString('yz-shell-v4', $sw);
+        $this->assertStringNotContainsString("const SHELL = ['/',", $sw);
         $this->assertStringContainsString('PRIVATE_PREFIXES', $sw);
         $this->assertStringContainsString('x-public-cache', $sw);
         $this->assertStringContainsString('content-disposition', $sw);

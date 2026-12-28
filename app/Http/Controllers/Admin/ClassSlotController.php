@@ -10,6 +10,7 @@ use App\Services\AuditService;
 use App\Services\SchedulingService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class ClassSlotController extends CrudController
 {
@@ -77,7 +78,7 @@ class ClassSlotController extends CrudController
     protected function rules(?Model $record): array
     {
         return [
-            'teacher_id' => ['required', 'exists:users,id'],
+            'teacher_id' => ['required', Rule::exists('users', 'id')->where(fn ($q) => $q->where('role', 'teacher')->where(fn ($x) => $x->where('is_active', true)->orWhere('id', $record?->teacher_id)))],
             'title' => ['required', 'string', 'max:150'],
             'type' => ['required', 'in:private,group'],
             'level' => ['nullable', 'in:'.implode(',', config('yazd.levels'))],

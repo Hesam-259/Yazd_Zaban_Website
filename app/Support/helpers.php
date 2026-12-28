@@ -104,3 +104,22 @@ if (! function_exists('display_number')) {
         return app()->getLocale() === 'fa' ? fa_digits($value) : (string) $value;
     }
 }
+
+if (! function_exists('safe_embed_url')) {
+    /** Allow iframe embedding only from known HTTPS media hosts. Other URLs stay as plain links. */
+    function safe_embed_url(?string $url): ?string
+    {
+        if (! $url) {
+            return null;
+        }
+        $parts = parse_url($url);
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $host = strtolower((string) ($parts['host'] ?? ''));
+        $allowed = ['www.youtube.com', 'youtube.com', 'youtube-nocookie.com', 'www.youtube-nocookie.com', 'player.vimeo.com', 'vimeo.com', 'www.aparat.com', 'aparat.com'];
+        if ($scheme !== 'https' || ! in_array($host, $allowed, true)) {
+            return null;
+        }
+
+        return $url;
+    }
+}

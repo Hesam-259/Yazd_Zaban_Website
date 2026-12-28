@@ -15,6 +15,10 @@ class ExerciseService
     public function startAttempt(User $user, Exercise $exercise): ExerciseAttempt
     {
         return DB::transaction(function () use ($user, $exercise) {
+            // Serialize starts for the same exercise, then lock the learner row. This prevents
+            // two tabs from creating two in-progress attempts for the same user/exercise.
+            Exercise::query()->lockForUpdate()->findOrFail($exercise->id);
+            User::query()->whereKey($user->id)->lockForUpdate()->first();
             $active = ExerciseAttempt::query()
                 ->where('exercise_id', $exercise->id)
                 ->where('user_id', $user->id)

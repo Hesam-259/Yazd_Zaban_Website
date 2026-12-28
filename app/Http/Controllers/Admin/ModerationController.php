@@ -10,6 +10,7 @@ use App\Models\Report;
 use App\Models\Review;
 use App\Services\AuditService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class ModerationController extends Controller
 {
@@ -55,7 +56,10 @@ class ModerationController extends Controller
     public function resolveReport(Request $request, Report $report)
     {
         $data = $request->validate(['status' => ['required', 'in:open,resolved,dismissed']]);
-        $report->update(['status' => $data['status'], 'resolved_by' => $request->user()->id]);
+        $openKey = $data['status'] === 'open'
+            ? hash('sha256', $report->reporter_id.'|'.$report->reportable_type.'|'.$report->reportable_id)
+            : null;
+        $report->update(['status' => $data['status'], 'open_key' => $openKey, 'resolved_by' => $request->user()->id]);
         AuditService::log('moderation.report', $report, $data);
 
         return back()->with('status', __('Saved.'));
@@ -81,7 +85,12 @@ class ModerationController extends Controller
     public function updateReply(Request $request, CommunityReply $reply)
     {
         $data = $request->validate(['status' => ['required', 'in:published,hidden']]);
-        $reply->update($data);
+        DB::transaction(function () use ($reply, $data) {
+            $post = CommunityPost::query()->lockForUpdate()->findOrFail($reply->post_id);
+            $locked = CommunityReply::query()->lockForUpdate()->findOrFail($reply->id);
+            $locked->update($data);
+            $post->syncRepliesCount();
+        });
         AuditService::log('moderation.reply', $reply, $data);
 
         return back()->with('status', __('Saved.'));

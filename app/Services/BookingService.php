@@ -373,7 +373,7 @@ class BookingService
             return;
         }
         $order->update(['status' => 'cancelled']);
-        Payment::query()->where('order_id', $order->id)->whereIn('status', ['initializing', 'initiated', 'verifying'])->update(['status' => 'cancelled']);
+        Payment::query()->where('order_id', $order->id)->whereIn('status', ['initializing', 'initiated'])->update(['status' => 'cancelled']);
         CouponReservation::query()->where('order_id', $order->id)->whereNull('consumed_at')->whereNull('released_at')->update(['released_at' => now()]);
     }
 

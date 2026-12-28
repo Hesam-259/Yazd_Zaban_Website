@@ -97,7 +97,7 @@ class DiscussionSessionController extends CrudController
         return [
             'title' => ['required', 'string', 'max:200'],
             'slug' => ['nullable', 'string', 'max:200', 'regex:/^[a-z0-9-]+$/', Rule::unique('discussion_sessions', 'slug')->ignore($record?->id)],
-            'teacher_id' => ['nullable', 'exists:users,id'],
+            'teacher_id' => ['nullable', Rule::exists('users', 'id')->where(fn ($q) => $q->where('role', 'teacher')->where(fn ($x) => $x->where('is_active', true)->orWhere('id', $record?->teacher_id)))],
             'description' => ['required', 'string', 'max:10000'],
             'topic' => ['nullable', 'string', 'max:200'],
             'topic_category' => ['nullable', 'string', 'max:60'],

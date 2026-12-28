@@ -30,9 +30,7 @@ class CertificateController extends Controller
 
     public function restore(Certificate $certificate)
     {
-        $certificate->update(['revoked_at' => null, 'revocation_reason' => null]);
-        AuditService::log('admin.certificate.restore', $certificate);
-
-        return back()->with('status', __('Saved.'));
+        // Revoked certificates are historical records. They are never revived with the old code.
+        return back()->withErrors(['certificate' => __('A revoked certificate cannot be restored. The learner needs a new completion and certificate.')]);
     }
 }
