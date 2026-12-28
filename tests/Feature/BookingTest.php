@@ -87,7 +87,8 @@ class BookingTest extends TestCase
 
         $this->actingAs($student)->post(route('bookings.discussion.store', $session->slug))->assertSessionHasErrors('booking');
         $this->assertDatabaseHas('discussion_registrations', ['discussion_session_id' => $session->id, 'user_id' => $student->id, 'status' => 'cancelled']);
-        $this->assertDatabaseHas('orders', ['user_id' => $student->id, 'status' => 'pending']);
+        // A failed payment initialization must leave no payable order behind.
+        $this->assertDatabaseHas('orders', ['user_id' => $student->id, 'status' => 'cancelled']);
     }
 
     public function test_class_booking_prevents_overlap_and_respects_capacity(): void

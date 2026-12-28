@@ -5,19 +5,25 @@ namespace App\Services;
 use App\Exceptions\BookingException;
 use App\Models\ClassBooking;
 use App\Models\ClassSlot;
+use App\Models\CouponReservation;
 use App\Models\DiscussionRegistration;
 use App\Models\DiscussionSession;
 use App\Models\Order;
+use App\Models\Payment;
 use App\Models\Refund;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 class BookingService
 {
+    public function __construct(private SchedulingService $scheduling) {}
+
     public function bookDiscussion(User $user, DiscussionSession $session): DiscussionRegistration
     {
         return DB::transaction(function () use ($user, $session) {
-            // Lock the session row to prevent overselling the last seat.
+            // Lock the learner first (stable order), then the session.
+            User::query()->whereKey($user->id)->lockForUpdate()->first();
             $locked = DiscussionSession::query()->lockForUpdate()->findOrFail($session->id);
 
             if (! $locked->isOpenForRegistration()) {
@@ -31,6 +37,12 @@ class BookingService
 
             if ($existing && in_array($existing->status, ['confirmed', 'pending_payment', 'waitlisted'], true)) {
                 throw new BookingException(__('booking.already_booked'));
+            }
+
+            try {
+                $this->scheduling->assertNoLearnerOverlap($user, $locked->starts_at, $locked->ends_at, false);
+            } catch (RuntimeException) {
+                throw new BookingException(__('booking.overlap'));
             }
 
             if ($locked->seatsLeft() <= 0) {
@@ -86,6 +98,9 @@ class BookingService
                         );
                     }
                 }
+            } else {
+                $this->invalidatePendingOrder($registration->order_id, $registration->user_id, DiscussionSession::class, $session->id);
+                $registration->update(['order_id' => null]);
             }
 
             // A released seat should be offered to the first person on the waitlist.
@@ -122,7 +137,7 @@ class BookingService
 
         DB::transaction(function () use ($session) {
             $locked = DiscussionSession::query()->lockForUpdate()->findOrFail($session->id);
-            if ($locked->seatsLeft() <= 0) {
+            if (! $locked->isOpenForRegistration() || $locked->seatsLeft() <= 0) {
                 return;
             }
             $next = DiscussionRegistration::query()
@@ -132,6 +147,16 @@ class BookingService
                 ->lockForUpdate()
                 ->first();
             if (! $next) {
+                return;
+            }
+            $existingOrder = Order::query()
+                ->where('user_id', $next->user_id)
+                ->where('orderable_type', DiscussionSession::class)
+                ->where('orderable_id', $locked->id)
+                ->where('status', 'pending')
+                ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()))
+                ->exists();
+            if ($existingOrder) {
                 return;
             }
 
@@ -147,7 +172,7 @@ class BookingService
                 'status' => 'pending',
                 'expires_at' => now()->addMinutes($ttl),
             ]);
-            $next->update(['status' => 'pending_payment', 'payment_status' => 'pending', 'order_id' => $order->id]);
+            $next->update(['status' => 'pending_payment', 'payment_status' => 'pending', 'order_id' => $order->id, 'cancelled_at' => null]);
 
             DB::afterCommit(function () use ($next, $order, $locked, $ttl) {
                 app(NotificationService::class)->send(
@@ -165,7 +190,7 @@ class BookingService
     {
         DB::transaction(function () use ($session) {
             $locked = DiscussionSession::query()->lockForUpdate()->findOrFail($session->id);
-            if ($locked->seatsLeft() <= 0) {
+            if (! $locked->isOpenForRegistration() || $locked->seatsLeft() <= 0) {
                 return;
             }
             $next = DiscussionRegistration::query()
@@ -177,7 +202,7 @@ class BookingService
             if (! $next) {
                 return;
             }
-            $next->update(['status' => 'confirmed', 'payment_status' => 'not_required']);
+            $next->update(['status' => 'confirmed', 'payment_status' => 'not_required', 'cancelled_at' => null]);
             DB::afterCommit(function () use ($next, $locked) {
                 app(NotificationService::class)->send(
                     $next->user,
@@ -227,6 +252,7 @@ class BookingService
     public function bookClass(User $user, ClassSlot $slot): ClassBooking
     {
         return DB::transaction(function () use ($user, $slot) {
+            User::query()->whereKey($user->id)->lockForUpdate()->first();
             $locked = ClassSlot::query()->lockForUpdate()->findOrFail($slot->id);
 
             if (! $locked->is_published || $locked->starts_at->isPast()) {
@@ -238,15 +264,9 @@ class BookingService
                 throw new BookingException(__('booking.already_booked'));
             }
 
-            // Prevent the learner from holding overlapping bookings.
-            $overlap = ClassBooking::query()
-                ->where('user_id', $user->id)
-                ->whereIn('status', ClassSlot::OCCUPYING_STATUSES)
-                ->whereHas('slot', function ($q) use ($locked) {
-                    $q->where('starts_at', '<', $locked->ends_at)->where('ends_at', '>', $locked->starts_at);
-                })
-                ->exists();
-            if ($overlap) {
+            try {
+                $this->scheduling->assertNoLearnerOverlap($user, $locked->starts_at, $locked->ends_at, false);
+            } catch (RuntimeException) {
                 throw new BookingException(__('booking.overlap'));
             }
 
@@ -295,6 +315,9 @@ class BookingService
                         );
                     }
                 }
+            } else {
+                $this->invalidatePendingOrder($booking->order_id, $booking->user_id, ClassSlot::class, $slot->id);
+                $booking->update(['order_id' => null]);
             }
 
             return [$booking->refresh(), true];
@@ -316,13 +339,42 @@ class BookingService
         return $booking;
     }
 
+    /** Confirm a pending hold only when it is still eligible. */
     public function confirmAfterPayment(DiscussionRegistration|ClassBooking $booking): void
     {
-        $booking->update([
-            'status' => 'confirmed',
-            'payment_status' => 'paid',
-        ]);
-        AuditService::log('booking.confirm', $booking, ['user_id' => $booking->user_id]);
+        DB::transaction(function () use ($booking) {
+            $locked = $booking->newQuery()->lockForUpdate()->findOrFail($booking->id);
+            if ($locked->status !== 'pending_payment') {
+                throw new BookingException(__('The booking is not eligible for confirmation.'));
+            }
+            $item = $locked instanceof ClassBooking
+                ? ClassSlot::query()->lockForUpdate()->findOrFail($locked->class_slot_id)
+                : DiscussionSession::query()->lockForUpdate()->findOrFail($locked->discussion_session_id);
+            $available = $locked instanceof ClassBooking
+                ? ($item->is_published && ! $item->starts_at->isPast())
+                : $item->isOpenForRegistration();
+            if (! $available || $item->occupiedCount() > (int) $item->capacity) {
+                throw new BookingException(__('The booking is not eligible for confirmation.'));
+            }
+            $locked->update(['status' => 'confirmed', 'payment_status' => 'paid']);
+            AuditService::log('booking.confirm', $locked, ['user_id' => $locked->user_id]);
+        });
+    }
+
+    /** Cancel an unpaid linked order, its open payment attempts, and its coupon reservation. */
+    private function invalidatePendingOrder(?int $orderId, int $userId, string $type, int $itemId): void
+    {
+        $order = $orderId
+            ? Order::query()->lockForUpdate()->find($orderId)
+            : Order::query()->where('user_id', $userId)->where('orderable_type', $type)->where('orderable_id', $itemId)
+                ->where('status', 'pending')->lockForUpdate()->latest('id')->first();
+
+        if (! $order || $order->status !== 'pending' || $order->user_id !== $userId) {
+            return;
+        }
+        $order->update(['status' => 'cancelled']);
+        Payment::query()->where('order_id', $order->id)->whereIn('status', ['initializing', 'initiated', 'verifying'])->update(['status' => 'cancelled']);
+        CouponReservation::query()->where('order_id', $order->id)->whereNull('consumed_at')->whereNull('released_at')->update(['released_at' => now()]);
     }
 
     private function paidOrderFor(?int $orderId, int $userId, string $type, int $itemId): ?Order

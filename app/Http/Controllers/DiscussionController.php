@@ -15,7 +15,7 @@ class DiscussionController extends Controller
             abort(404);
         }
         $query = DiscussionSession::upcoming()->with('teacher')
-            ->withCount(['registrations as confirmed_count' => fn ($q) => $q->where('status', 'confirmed')]);
+            ->withCount(['registrations as confirmed_count' => fn ($q) => $q->whereIn('status', DiscussionSession::OCCUPYING_STATUSES)]);
         if (in_array($request->input('level'), config('yazd.levels'), true)) {
             $query->where('level', $request->input('level'));
         }
@@ -40,7 +40,7 @@ class DiscussionController extends Controller
         }
         $session = DiscussionSession::query()->where('slug', $slug)->where('is_published', true)
             ->with('teacher')
-            ->withCount(['registrations as confirmed_count' => fn ($q) => $q->where('status', 'confirmed')])
+            ->withCount(['registrations as confirmed_count' => fn ($q) => $q->whereIn('status', DiscussionSession::OCCUPYING_STATUSES)])
             ->firstOrFail();
         $registration = $request->user()
             ? $session->registrations()->where('user_id', $request->user()->id)->first()

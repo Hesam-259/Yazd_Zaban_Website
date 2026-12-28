@@ -38,13 +38,19 @@ class ZarinpalGateway implements PaymentGateway
         return $this->sandbox ? 'https://sandbox.zarinpal.com' : 'https://payment.zarinpal.com';
     }
 
-    /** Convert the Toman order amount into the gateway currency unit (Rial for Zarinpal v4). */
+    /**
+     * Convert the Toman order amount into Rial (the only currency this Zarinpal v4 driver sends).
+     * An unsupported currency configuration is rejected instead of sending a mismatched amount.
+     */
     public function gatewayAmount(Order $order): int
     {
-        $factor = (int) config('yazd.payment.toman_to_rial', 10);
         $currency = strtoupper((string) config('yazd.payment.currency', 'IRR'));
+        if ($currency !== 'IRR') {
+            throw new PaymentException(__('payment.not_configured'));
+        }
+        $factor = max(1, (int) config('yazd.payment.toman_to_rial', 10));
 
-        return $currency === 'IRR' ? (int) $order->total_amount * $factor : (int) $order->total_amount;
+        return (int) $order->total_amount * $factor;
     }
 
     public function initiate(Order $order): array

@@ -18,8 +18,10 @@ class DashboardController extends Controller
         return view('teacher.dashboard', [
             'courses' => $teacher->coursesTaught()->withCount(['enrollments as students_count' => fn ($q) => $q->where('status', 'active')])->latest()->limit(5)->get(),
             'upcomingSessions' => DiscussionSession::query()->where('teacher_id', $teacher->id)->where('starts_at', '>=', now())->orderBy('starts_at')->limit(5)->get(),
-            'pendingSubmissions' => Submission::query()->where('status', 'pending')->where(function ($q) use ($courseIds) {
-                $q->whereIn('course_id', $courseIds)->orWhereNull('course_id');
+            // Must match the teacher submission queue exactly (no unrelated standalone records).
+            'pendingSubmissions' => Submission::query()->where('status', 'pending')->where(function ($q) use ($courseIds, $teacher) {
+                $q->whereIn('course_id', $courseIds)
+                    ->orWhereHas('exercise.course', fn ($c) => $c->where('teacher_id', $teacher->id));
             })->count(),
             'sessionCount' => $sessionIds->count(),
         ]);

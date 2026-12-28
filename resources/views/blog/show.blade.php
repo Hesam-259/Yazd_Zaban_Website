@@ -4,7 +4,7 @@
 @section('og_type', 'article')
 @push('meta')
 <meta property="article:published_time" content="{{ optional($article->published_at)->toIso8601String() }}">
-<script type="application/ld+json">{!! json_encode(['@context' => 'https://schema.org', '@type' => 'Article', 'headline' => $article->title, 'datePublished' => optional($article->published_at)->toIso8601String(), 'author' => ['@type' => 'Person', 'name' => $article->author?->name ?? 'Yazd Zaban']], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) !!}</script>
+<script type="application/ld+json">{!! json_encode(['@context' => 'https://schema.org', '@type' => 'Article', 'headline' => $article->title, 'datePublished' => optional($article->published_at)->toIso8601String(), 'author' => ['@type' => 'Person', 'name' => $article->author?->name ?? 'Yazd Zaban']], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) !!}</script>
 @endpush
 @section('content')
 <section class="section container">

@@ -31,10 +31,15 @@ class MediaController extends Controller
         $data = $request->validate([
             'file' => ['required', 'file', 'max:'.(int) config('yazd.uploads.max_kb', 10240)],
             'group' => ['required', 'in:image,audio,document,video'],
+            'visibility' => ['nullable', 'in:public,private'],
             'alt_text' => ['nullable', 'string', 'max:255'],
         ]);
+        // Images default to public for site thumbnails. Audio, video and documents default to
+        // private storage and are served only through authorized routes.
+        $visibility = $data['visibility'] ?? ($data['group'] === 'image' ? 'public' : 'private');
+        $disk = $visibility === 'public' ? 'public' : 'local';
         try {
-            $asset = $this->media->store($request->file('file'), $request->user(), [$data['group']], 'public', $data['alt_text'] ?? null);
+            $asset = $this->media->store($request->file('file'), $request->user(), [$data['group']], $disk, $data['alt_text'] ?? null);
         } catch (RuntimeException $e) {
             return back()->withErrors(['file' => $e->getMessage()]);
         }

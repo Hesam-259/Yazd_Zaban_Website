@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Models\Category;
+use App\Models\Course;
 use App\Models\LearningResource;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
@@ -53,9 +54,10 @@ class LearningResourceController extends CrudController
             ['name' => 'type', 'label' => __('Type'), 'type' => 'select', 'options' => LearningResource::TYPES],
             ['name' => 'level', 'label' => __('Level'), 'type' => 'select', 'options' => ['' => '—'] + array_combine(config('yazd.levels'), config('yazd.levels'))],
             ['name' => 'category_id', 'label' => __('Category'), 'type' => 'select', 'options' => fn () => Category::where('type', 'resource')->pluck('name_fa', 'id')->all()],
+            ['name' => 'course_id', 'label' => __('Course'), 'type' => 'select', 'options' => fn () => ['' => '—'] + Course::orderBy('title')->pluck('title', 'id')->all(), 'hint' => 'Required for paid learner access. Paid resources without a course are admin-only.'],
             ['name' => 'summary', 'label' => 'Summary', 'type' => 'textarea'],
             ['name' => 'body', 'label' => __('Description'), 'type' => 'textarea', 'rows' => 12],
-            ['name' => 'file_path', 'label' => 'File path (public disk)', 'type' => 'text'],
+            ['name' => 'file_path', 'label' => 'Private storage path (e.g. media/paid/guide.pdf)', 'type' => 'text'],
             ['name' => 'media_url', 'label' => 'Media URL', 'type' => 'text'],
             ['name' => 'is_free', 'label' => __('Free'), 'type' => 'checkbox'],
             ['name' => 'is_published', 'label' => __('Published'), 'type' => 'checkbox'],
@@ -72,10 +74,11 @@ class LearningResourceController extends CrudController
             'type' => ['required', 'in:'.implode(',', array_keys(LearningResource::TYPES))],
             'level' => ['nullable', 'in:'.implode(',', config('yazd.levels'))],
             'category_id' => ['nullable', 'exists:categories,id'],
+            'course_id' => ['nullable', 'exists:courses,id'],
             'summary' => ['nullable', 'string', 'max:1000'],
             'body' => ['nullable', 'string', 'max:100000'],
-            'file_path' => ['nullable', 'string', 'max:500'],
-            'media_url' => ['nullable', 'string', 'max:500'],
+            'file_path' => ['nullable', 'string', 'max:500', 'regex:/^(?!\/)(?!.*\.\.)[A-Za-z0-9_.\/-]+$/'],
+            'media_url' => ['nullable', 'url:http,https', 'max:500'],
             'is_free' => ['nullable', 'boolean'],
             'is_published' => ['nullable', 'boolean'],
             'meta_title' => ['nullable', 'string', 'max:200'],
@@ -87,6 +90,9 @@ class LearningResourceController extends CrudController
     {
         if (empty($data['slug'])) {
             $data['slug'] = $this->uniqueSlug(LearningResource::class, $data['title'], fn ($s) => $s, $record?->id);
+        }
+        if (empty($data['course_id'])) {
+            $data['course_id'] = null;
         }
 
         return $data;

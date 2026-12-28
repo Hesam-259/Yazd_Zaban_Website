@@ -31,7 +31,7 @@ class LessonController extends Controller
             'title' => ['required', 'string', 'max:190'],
             'type' => ['required', Rule::in(Lesson::TYPES)],
             'content' => ['nullable', 'string', 'max:50000'],
-            'media_url' => ['nullable', 'url', 'max:500'],
+            'media_url' => ['nullable', 'url:http,https', 'max:500'],
             'duration_minutes' => ['required', 'integer', 'min:0', 'max:600'],
             'objectives' => ['nullable', 'string', 'max:1000'],
             'is_free_preview' => ['nullable', 'boolean'],

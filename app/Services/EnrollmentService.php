@@ -18,16 +18,31 @@ class EnrollmentService
 
     public function enroll(User $user, Course $course, string $source = 'free'): Enrollment
     {
-        $enrollment = Enrollment::query()->firstOrCreate(
-            ['user_id' => $user->id, 'course_id' => $course->id],
-            ['source' => $source, 'status' => 'active', 'enrolled_at' => now()],
-        );
+        return DB::transaction(function () use ($user, $course, $source) {
+            $enrollment = Enrollment::query()->firstOrCreate(
+                ['user_id' => $user->id, 'course_id' => $course->id],
+                ['source' => $source, 'status' => 'active', 'enrolled_at' => now()],
+            );
 
-        if ($enrollment->status !== 'active') {
-            $enrollment->update(['status' => 'active', 'enrolled_at' => now()]);
-        }
+            if ($enrollment->status !== 'active') {
+                $wasRevoked = $enrollment->status === 'revoked';
+                $enrollment->update([
+                    'status' => 'active',
+                    'source' => $source,
+                    'enrolled_at' => now(),
+                    // A repurchased course needs a fresh completion before a new certificate.
+                    'completed_at' => $wasRevoked ? null : $enrollment->completed_at,
+                ]);
+                if ($wasRevoked) {
+                    LessonProgress::query()->where('user_id', $user->id)->where('course_id', $course->id)->delete();
+                    $exerciseIds = Exercise::query()->where('course_id', $course->id)->pluck('id');
+                    ExerciseAttempt::query()->where('user_id', $user->id)->whereIn('exercise_id', $exerciseIds)->delete();
+                    AuditService::log('enrollment.reactivate', $enrollment, ['user_id' => $user->id, 'course_id' => $course->id, 'source' => $source]);
+                }
+            }
 
-        return $enrollment;
+            return $enrollment->refresh();
+        });
     }
 
     /** Revoke access (e.g. after a full refund). Existing progress and certificates are revoked too. */
@@ -36,7 +51,8 @@ class EnrollmentService
         Enrollment::query()->where('user_id', $user->id)->where('course_id', $course->id)
             ->update(['status' => 'revoked']);
         Certificate::query()->where('user_id', $user->id)->where('course_id', $course->id)
-            ->whereNull('revoked_at')->update(['revoked_at' => now()]);
+            ->whereNull('revoked_at')->update(['revoked_at' => now(), 'revocation_reason' => 'Enrollment revoked']);
+        AuditService::log('enrollment.revoke', null, ['user_id' => $user->id, 'course_id' => $course->id]);
     }
 
     public function hasAccess(?User $user, Course $course): bool
@@ -121,15 +137,16 @@ class EnrollmentService
         if ($course->completion_require_exercises) {
             $exerciseIds = Exercise::query()->where('course_id', $course->id)->where('is_published', true)->pluck('id');
             foreach ($exerciseIds as $exerciseId) {
+                // Only a genuinely graded attempt can satisfy completion. Pending manual
+                // submissions do not count, and the passing threshold is 60%.
                 $best = ExerciseAttempt::query()
                     ->where('exercise_id', $exerciseId)
                     ->where('user_id', $user->id)
-                    ->where(function ($q) {
-                        $q->where('status', 'graded')->orWhereNotNull('submitted_at');
-                    })
+                    ->where('status', 'graded')
+                    ->whereNotNull('score')
                     ->orderByDesc('score')
                     ->first();
-                if (! $best || ($best->status !== 'submitted' && $best->max_score > 0 && ($best->score / $best->max_score) < 0.6)) {
+                if (! $best || (float) $best->max_score <= 0 || ((float) $best->score / (float) $best->max_score) < 0.6) {
                     return false;
                 }
             }

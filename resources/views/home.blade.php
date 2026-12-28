@@ -11,7 +11,7 @@
             <h1>{{ $s('hero')?->title ?: 'انگلیسی را جدی‌تر یاد بگیرید، از همان سطحی که هستید.' }}</h1>
             <p class="lead">{{ $s('hero')?->subtitle ?: 'یزد زبان یک پلتفرم یادگیری برای فارسی‌زبانانی است که می‌خواهند از سطح متوسط به سطح پیشرفته برسند: دوره‌های ساخت‌یافته، تمرین تعاملی، لغت با مرور منظم و مکالمه آزاد با راهنمایی مدرس.' }}</p>
             <div class="btn-row">
-                <a class="btn btn-lg" href="{{ route('courses.index') }}">{{ __('Explore Courses') }}</a>
+                @if(feature_enabled('courses'))<a class="btn btn-lg" href="{{ route('courses.index') }}">{{ __('Explore Courses') }}</a>@endif
                 @if(feature_enabled('placement'))<a class="btn btn-outline btn-lg" href="{{ route('placement.index') }}">{{ __('Start Placement Test') }}</a>@endif
             </div>
             <div class="hero-stats">
@@ -24,14 +24,14 @@
             @foreach([['B1', 'پایه‌های محکم برای مکالمه روزمره'], ['B2', 'روانی بیشتر در کار و تحصیل'], ['C1', 'بیان دقیق و آکادمیک'], ['C2', 'تسلط نزدیک به زبان مادری']] as [$lv, $desc])
                 <div class="level-pill">
                     <div><strong>{{ $lv }}</strong> <small>{{ $desc }}</small></div>
-                    <a class="btn btn-sm btn-ghost" href="{{ route('courses.index', ['level' => $lv]) }}">{{ __('View all') }}</a>
+                    @if(feature_enabled('courses'))<a class="btn btn-sm btn-ghost" href="{{ route('courses.index', ['level' => $lv]) }}">{{ __('View all') }}</a>@endif
                 </div>
             @endforeach
         </div>
     </div>
 </section>
 
-@if($featuredCourses->isNotEmpty() || $latestCourses->isNotEmpty())
+@if(feature_enabled('courses') && ($featuredCourses->isNotEmpty() || $latestCourses->isNotEmpty()))
 <section class="section container">
     <div class="section-title">
         <div><span class="eyebrow">{{ __('Courses') }}</span><h2>{{ $s('hero')?->link_label ?: __('Featured English courses') }}</h2><p>{{ __('Sample courses are demonstration content and can be edited by administrators.') }}</p></div>

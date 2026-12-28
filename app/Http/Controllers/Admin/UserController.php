@@ -99,8 +99,12 @@ class UserController extends CrudController
         $wasActiveAdmin = $record->role === 'admin' && $record->is_active;
         $staysActiveAdmin = ($data['role'] ?? $record->role) === 'admin' && (bool) ($data['is_active'] ?? $record->is_active);
         if ($wasActiveAdmin && ! $staysActiveAdmin) {
-            $otherActiveAdmins = User::query()
-                ->where('role', 'admin')->where('is_active', true)->where('id', '!=', $record->id)->exists();
+            // Lock all active administrators in one transaction so concurrent demotions
+            // cannot each see another admin and remove the last active administrator.
+            $activeAdminIds = User::query()
+                ->where('role', 'admin')->where('is_active', true)
+                ->orderBy('id')->lockForUpdate()->pluck('id');
+            $otherActiveAdmins = $activeAdminIds->contains(fn ($id) => (int) $id !== (int) $record->id);
             if (! $otherActiveAdmins) {
                 throw new \RuntimeException(__('The last active administrator cannot be deactivated or changed to another role.'));
             }
@@ -116,8 +120,10 @@ class UserController extends CrudController
             throw new \RuntimeException(__('You cannot delete your own account.'));
         }
         if ($record->role === 'admin' && $record->is_active) {
-            $otherActiveAdmins = User::query()
-                ->where('role', 'admin')->where('is_active', true)->where('id', '!=', $record->id)->exists();
+            $activeAdminIds = User::query()
+                ->where('role', 'admin')->where('is_active', true)
+                ->orderBy('id')->lockForUpdate()->pluck('id');
+            $otherActiveAdmins = $activeAdminIds->contains(fn ($id) => (int) $id !== (int) $record->id);
             if (! $otherActiveAdmins) {
                 throw new \RuntimeException(__('The last active administrator cannot be deleted.'));
             }

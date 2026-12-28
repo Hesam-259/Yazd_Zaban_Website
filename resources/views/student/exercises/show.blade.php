@@ -18,8 +18,14 @@
             <a class="btn" href="{{ route('submissions.create', ['exercise_id' => $exercise->id, 'type' => in_array($exercise->type, ['speaking', 'pronunciation'], true) ? 'speaking' : 'writing']) }}">{{ $exercise->type === 'writing' ? __('Submit writing') : __('Submit recording') }}</a>
         </div>
     @else
+        @if($expired)
+            <div class="alert">{{ __('The time limit for your attempt has ended. This attempt cannot be submitted.') }} <a href="{{ route('exercises.show', [$exercise->slug, 'new' => 1]) }}">{{ __('Start a new attempt') }}</a></div>
+        @elseif($exercise->time_limit_minutes && ! $attempt)
+            <div class="alert">{{ __('Start a new attempt to answer this time-limited exercise.') }} <a href="{{ route('exercises.show', [$exercise->slug, 'new' => 1]) }}">{{ __('Start a new attempt') }}</a></div>
+        @else
         <form method="POST" action="{{ route('exercises.submit', $exercise->slug) }}" class="stack">
             @csrf
+            @if($attempt)<input type="hidden" name="attempt_id" value="{{ $attempt->id }}">@endif
             @forelse($questions as $question)
                 <div class="question-card">
                     <div class="q-head"><strong>{{ display_number($loop->iteration) }}. {{ $question->question }}</strong><span class="badge">{{ display_number($question->points) }} pt</span></div>
@@ -40,6 +46,7 @@
             @endforelse
             @if($questions->isNotEmpty())<button class="btn btn-lg" type="submit">{{ __('Submit answers') }}</button>@endif
         </form>
+        @endif
     @endif
     @if($attempts->isNotEmpty())
         <div class="card" style="margin-top:1.5rem">

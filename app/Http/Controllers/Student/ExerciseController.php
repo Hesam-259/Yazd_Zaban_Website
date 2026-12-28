@@ -25,16 +25,17 @@ class ExerciseController extends Controller
             $query->where(function ($q) use ($user) {
                 // Standalone exercises are open to all active users.
                 $q->whereNull('course_id')
-                    // Exercises in a published course need course access, unless the user is its teacher.
+                    // Exercises in a published course require access, unless the user teaches that course.
                     ->orWhere(function ($sub) use ($user) {
                         $sub->whereHas('course', function ($c) use ($user) {
                             $c->where('status', 'published');
-                            if (! $user->isTeacher()) {
+                            if ($user->isTeacher()) {
+                                $c->where('teacher_id', $user->id);
+                            } else {
                                 $c->whereIn('id', $user->enrollments()->where('status', 'active')->select('course_id'));
                             }
                         });
-                    })
-                    ->orWhereHas('course', fn ($c) => $c->where('status', 'published')->where('teacher_id', $user->id));
+                    });
             });
         }
 
@@ -57,16 +58,46 @@ class ExerciseController extends Controller
             abort(404);
         }
         abort_unless($this->enrollments->canAccessExercise($request->user(), $exercise), 404);
-        $questions = $exercise->questions()->get();
-        if ($exercise->randomized) {
-            $questions = $questions->shuffle()->values();
+        $user = $request->user();
+        $attempt = null;
+        $expired = false;
+
+        $latest = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)->latest('id')->first();
+        $inProgress = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
+            ->where('status', 'in_progress')->latest('id')->first();
+
+        if ($inProgress) {
+            if ($this->exercises->attemptExpired($exercise, $inProgress)) {
+                $inProgress->update(['status' => 'expired', 'submitted_at' => now()]);
+                $expired = true;
+            } else {
+                $attempt = $inProgress;
+            }
+        } elseif ((int) $exercise->time_limit_minutes > 0) {
+            $hasSubmitted = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
+                ->whereNotIn('status', ['in_progress', 'expired'])->exists();
+            if (! $hasSubmitted || $request->boolean('new')) {
+                $attempt = $this->exercises->startAttempt($user, $exercise);
+            }
+        } elseif ($exercise->randomized) {
+            $attempt = $this->exercises->startAttempt($user, $exercise);
         }
-        $attempts = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $request->user()->id)->latest()->limit(10)->get();
+
+        $questions = $exercise->questions()->get();
+        $order = $attempt?->question_order;
+        if (is_array($order) && $order) {
+            $questions = $questions->sortBy(fn ($q) => array_search((int) $q->id, $order, true) === false ? PHP_INT_MAX : array_search((int) $q->id, $order, true))->values();
+        }
+
+        $attempts = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
+            ->whereNotIn('status', ['in_progress'])->latest()->limit(10)->get();
 
         return view('student.exercises.show', [
             'exercise' => $exercise->load('course'),
             'questions' => $questions,
             'attempts' => $attempts,
+            'attempt' => $attempt,
+            'expired' => $expired,
         ]);
     }
 
@@ -78,6 +109,7 @@ class ExerciseController extends Controller
         abort_unless($this->enrollments->canAccessExercise($request->user(), $exercise), 404);
         $data = $request->validate([
             'answers' => ['nullable', 'array'],
+            'answers.*' => ['nullable', 'string', 'max:5000'],
             'attempt_id' => ['nullable', 'integer'],
         ]);
         $attempt = $this->exercises->submit($request->user(), $exercise, $data['answers'] ?? [], isset($data['attempt_id']) ? (int) $data['attempt_id'] : null);
@@ -91,11 +123,17 @@ class ExerciseController extends Controller
             abort(404);
         }
         $user = $request->user();
-        abort_unless($attempt->user_id === $user->id || $user->isAdmin() || ($user->isTeacher() && $attempt->exercise->course?->teacher_id === $user->id), 403);
+        $exercise = $attempt->exercise;
+        $isGrader = $user->isAdmin()
+            || ($user->isTeacher() && $exercise && ($exercise->course?->teacher_id === $user->id || $exercise->created_by === $user->id));
+        abort_unless($attempt->user_id === $user->id || $isGrader, 403);
+
+        $revealAnswers = $isGrader || ($attempt->status === 'graded' && ! $attempt->needs_manual_grading);
 
         return view('student.exercises.result', [
             'attempt' => $attempt->load('exercise'),
             'questions' => $attempt->exercise->questions()->get(),
+            'revealAnswers' => $revealAnswers,
         ]);
     }
 }

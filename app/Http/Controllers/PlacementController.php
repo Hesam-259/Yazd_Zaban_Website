@@ -25,11 +25,17 @@ class PlacementController extends Controller
         if (! feature_enabled('placement')) {
             abort(404);
         }
-        $request->validate(['answers' => ['nullable', 'array']]);
+        $request->validate(['answers' => ['nullable', 'array'], 'answers.*' => ['nullable', 'string', 'max:1000']]);
         $answers = $request->input('answers', []);
         $questions = PlacementQuestion::query()->where('is_active', true)->orderBy('position')->orderBy('id')->get();
         if ($questions->isEmpty()) {
             return redirect()->route('placement.index')->withErrors(['placement' => __('No questions are active yet.')]);
+        }
+        $allowedKeys = $questions->pluck('id')->map(fn ($id) => (string) $id)->all();
+        foreach (array_keys($answers) as $key) {
+            if (! in_array((string) $key, $allowedKeys, true)) {
+                return back()->withInput()->withErrors(['placement' => __('The submitted answers do not match the assessment questions.')]);
+            }
         }
         $result = $this->placement->grade($answers, $request->user(), $request->ip());
         $request->session()->flash('placement_result', $result);
@@ -39,6 +45,9 @@ class PlacementController extends Controller
 
     public function result(Request $request)
     {
+        if (! feature_enabled('placement')) {
+            abort(404);
+        }
         $result = $request->session()->get('placement_result');
         if (! $result) {
             return redirect()->route('placement.index');

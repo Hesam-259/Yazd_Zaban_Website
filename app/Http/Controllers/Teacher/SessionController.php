@@ -16,7 +16,7 @@ class SessionController extends Controller
     public function index(Request $request)
     {
         return view('teacher.sessions', [
-            'sessions' => DiscussionSession::query()->where('teacher_id', $request->user()->id)->withCount(['registrations as confirmed_count' => fn ($q) => $q->whereIn('status', ['confirmed', 'attended'])])->orderByDesc('starts_at')->paginate(15),
+            'sessions' => DiscussionSession::query()->where('teacher_id', $request->user()->id)->withCount(['registrations as confirmed_count' => fn ($q) => $q->whereIn('status', DiscussionSession::OCCUPYING_STATUSES)])->orderByDesc('starts_at')->paginate(15),
         ]);
     }
 

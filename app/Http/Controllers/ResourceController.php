@@ -47,7 +47,8 @@ class ResourceController extends Controller
         }
         $query = LearningResource::published()->with('category');
         if ($q = trim((string) $request->input('q'))) {
-            $query->where(fn ($b) => $b->where('title', 'like', "%{$q}%")->orWhere('summary', 'like', "%{$q}%")->orWhere('body', 'like', "%{$q}%"));
+            // Never search protected bodies; paid content must not leak through search results.
+            $query->where(fn ($b) => $b->where('title', 'like', "%{$q}%")->orWhere('summary', 'like', "%{$q}%"));
         }
         if (isset(LearningResource::TYPES[$request->input('type')])) {
             $query->where('type', $request->input('type'));
@@ -103,7 +104,8 @@ class ResourceController extends Controller
                 'Cache-Control' => 'private, no-store',
             ]);
         }
-        if (Storage::disk('public')->exists($resource->file_path)) {
+        // Legacy public fallback is allowed only for free resources. Paid files must be private.
+        if ($resource->is_free && Storage::disk('public')->exists($resource->file_path)) {
             return Storage::disk('public')->download($resource->file_path, basename($resource->file_path), [
                 'X-Content-Type-Options' => 'nosniff',
                 'Cache-Control' => 'private, no-store',

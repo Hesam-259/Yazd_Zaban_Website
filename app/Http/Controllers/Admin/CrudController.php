@@ -159,13 +159,17 @@ abstract class CrudController extends Controller
 
     public function destroy(Request $request, string $id)
     {
-        $record = $this->model()::query()->findOrFail($id);
         try {
-            $this->beforeDelete($record);
+            $record = DB::transaction(function () use ($id) {
+                $record = $this->model()::query()->lockForUpdate()->findOrFail($id);
+                $this->beforeDelete($record);
+                $record->delete();
+
+                return $record;
+            });
         } catch (\RuntimeException $e) {
             return back()->withErrors(['record' => $e->getMessage()]);
         }
-        $record->delete();
         AuditService::log($this->routePrefix().'.delete', $record, ['label' => (string) ($record->getAttributes()['title'] ?? $record->getAttributes()['name'] ?? $record->getKey())]);
 
         return redirect()->route($this->routePrefix().'.index')->with('status', __('Saved.'));

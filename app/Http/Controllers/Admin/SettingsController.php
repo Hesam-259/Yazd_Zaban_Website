@@ -7,6 +7,7 @@ use App\Models\Setting;
 use App\Services\AuditService;
 use App\Services\Payment\PaymentManager;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class SettingsController extends Controller
 {
@@ -71,22 +72,41 @@ class SettingsController extends Controller
             }
         }
         $rules['placement_boundaries'] = ['nullable', 'json'];
-        $request->validate($rules);
+        $validated = $request->validate($rules);
 
-        foreach (array_keys($defaults) as $key) {
-            if (in_array($key, self::BOOLEAN_KEYS, true)) {
-                Setting::put($key, $request->boolean($key), 'feature');
-            } else {
-                Setting::put($key, (string) $request->input($key, ''), 'general');
-            }
-        }
+        // Validate the complete placement configuration BEFORE writing any setting.
+        $boundaries = null;
         if ($request->filled('placement_boundaries')) {
-            $decoded = json_decode((string) $request->input('placement_boundaries'), true);
-            if (! is_array($decoded) || array_filter($decoded, fn ($v) => ! is_numeric($v)) !== []) {
-                return back()->withInput()->withErrors(['placement_boundaries' => 'Must be a JSON object of level => minimum percent.']);
+            $decoded = json_decode((string) $validated['placement_boundaries'], true);
+            $levels = config('yazd.levels');
+            $valid = is_array($decoded) && $decoded !== [];
+            if ($valid) {
+                foreach ($decoded as $level => $min) {
+                    if (! is_string($level) || ! in_array($level, $levels, true) || ! is_numeric($min) || (float) $min < 0 || (float) $min > 100) {
+                        $valid = false;
+                        break;
+                    }
+                }
             }
-            Setting::put('placement_boundaries', json_encode($decoded), 'placement');
+            if (! $valid) {
+                return back()->withInput()->withErrors(['placement_boundaries' => __('Must be a JSON object of valid level => minimum percent (0 to 100).')]);
+            }
+            arsort($decoded);
+            $boundaries = $decoded;
         }
+
+        DB::transaction(function () use ($request, $defaults, $boundaries) {
+            foreach (array_keys($defaults) as $key) {
+                if (in_array($key, self::BOOLEAN_KEYS, true)) {
+                    Setting::put($key, $request->boolean($key), 'feature');
+                } else {
+                    Setting::put($key, (string) $request->input($key, ''), 'general');
+                }
+            }
+            if ($boundaries !== null) {
+                Setting::put('placement_boundaries', json_encode($boundaries), 'placement');
+            }
+        });
         AuditService::log('admin.settings.update');
         // Timestamps are stored in UTC. The site timezone setting is used by local_to_utc()/utc_to_local_input()
         // and locale_date(); do not mutate app.timezone at runtime (it does not persist between requests).

@@ -16,7 +16,7 @@ class ClassController extends Controller
         }
         $query = ClassSlot::query()->where('is_published', true)->where('starts_at', '>=', now())
             ->with('teacher')
-            ->withCount(['bookings as confirmed_count' => fn ($q) => $q->where('status', 'confirmed')]);
+            ->withCount(['bookings as confirmed_count' => fn ($q) => $q->whereIn('status', ClassSlot::OCCUPYING_STATUSES)]);
         if (in_array($request->input('type'), ['private', 'group'], true)) {
             $query->where('type', $request->input('type'));
         }

@@ -32,6 +32,7 @@ class BookingController extends Controller
 
     public function bookDiscussion(Request $request, DiscussionSession $session)
     {
+        abort_unless(feature_enabled('discussion'), 404);
         abort_unless($session->is_published, 404);
         $data = $request->validate(['coupon' => ['nullable', 'string', 'max:50']]);
         $user = $request->user();
@@ -47,13 +48,21 @@ class BookingController extends Controller
         }
 
         if ($registration->payment_status === 'pending') {
+            $order = null;
             try {
                 $order = $this->payments->createOrder($user, $session, $data['coupon'] ?? null);
                 $init = $this->payments->startPayment($order);
 
                 return redirect()->away($init['redirect_url']);
             } catch (PaymentException $e) {
-                $registration->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+                if ($order) {
+                    try {
+                        $this->payments->cancelOrder($order, 'payment_initialization_failed');
+                    } catch (PaymentException) {
+                    }
+                } else {
+                    $registration->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+                }
 
                 return back()->withErrors(['booking' => $e->getMessage()]);
             }
@@ -66,6 +75,7 @@ class BookingController extends Controller
 
     public function cancelDiscussion(Request $request, DiscussionRegistration $registration)
     {
+        abort_unless(feature_enabled('discussion'), 404);
         abort_unless($registration->user_id === $request->user()->id, 403);
         try {
             $this->bookings->cancelDiscussion($registration);
@@ -78,6 +88,7 @@ class BookingController extends Controller
 
     public function bookClass(Request $request, ClassSlot $slot)
     {
+        abort_unless(feature_enabled('classes'), 404);
         abort_unless($slot->is_published, 404);
         $data = $request->validate(['coupon' => ['nullable', 'string', 'max:50']]);
         $user = $request->user();
@@ -89,13 +100,21 @@ class BookingController extends Controller
         }
 
         if ($booking->payment_status === 'pending') {
+            $order = null;
             try {
                 $order = $this->payments->createOrder($user, $slot, $data['coupon'] ?? null);
                 $init = $this->payments->startPayment($order);
 
                 return redirect()->away($init['redirect_url']);
             } catch (PaymentException $e) {
-                $booking->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+                if ($order) {
+                    try {
+                        $this->payments->cancelOrder($order, 'payment_initialization_failed');
+                    } catch (PaymentException) {
+                    }
+                } else {
+                    $booking->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+                }
 
                 return back()->withErrors(['booking' => $e->getMessage()]);
             }
@@ -108,6 +127,7 @@ class BookingController extends Controller
 
     public function cancelClass(Request $request, ClassBooking $booking)
     {
+        abort_unless(feature_enabled('classes'), 404);
         abort_unless($booking->user_id === $request->user()->id, 403);
         try {
             $this->bookings->cancelClass($booking);

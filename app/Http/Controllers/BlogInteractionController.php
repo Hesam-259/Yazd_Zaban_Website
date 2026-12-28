@@ -10,6 +10,7 @@ class BlogInteractionController extends Controller
 {
     public function comment(Request $request, string $slug)
     {
+        abort_unless(feature_enabled('blog'), 404);
         $article = Article::published()->where('slug', $slug)->firstOrFail();
         $data = $request->validate(['body' => ['required', 'string', 'max:3000']]);
         ArticleComment::create([

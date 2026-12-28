@@ -177,6 +177,8 @@ Route::middleware(['auth', 'role:teacher,admin'])->prefix('teacher')->name('teac
     Route::get('/submissions', [Teacher\SubmissionController::class, 'index'])->name('submissions');
     Route::get('/submissions/{submission}', [Teacher\SubmissionController::class, 'show'])->name('submission');
     Route::post('/submissions/{submission}/grade', [Teacher\SubmissionController::class, 'grade'])->name('submission.grade');
+    Route::get('/exercise-attempts', [Teacher\ExerciseAttemptController::class, 'index'])->name('exercise-attempts.index');
+    Route::post('/exercise-attempts/{attempt}/grade', [Teacher\ExerciseAttemptController::class, 'grade'])->name('exercise-attempts.grade');
     Route::get('/schedule', [Teacher\ScheduleController::class, 'index'])->name('schedule');
     Route::post('/availability', [Teacher\ScheduleController::class, 'storeAvailability'])->name('availability.store');
     Route::delete('/availability/{availability}', [Teacher\ScheduleController::class, 'destroyAvailability'])->name('availability.destroy');

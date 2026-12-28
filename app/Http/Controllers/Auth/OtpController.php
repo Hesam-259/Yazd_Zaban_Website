@@ -9,7 +9,7 @@ use App\Models\User;
 use App\Services\OtpService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class OtpController extends Controller
@@ -68,21 +68,29 @@ class OtpController extends Controller
         $data = $request->validate(['code' => ['required', 'string', 'max:10']]);
         $code = strtr(trim($data['code']), ['۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4', '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9']);
         try {
-            $this->otp->verify($phone, $code, 'login');
+            $this->otp->verify($phone, $code, 'login', $request->ip());
         } catch (OtpException $e) {
             return back()->withErrors(['code' => $e->getMessage()]);
         }
 
-        $user = User::query()->firstOrCreate(
-            ['phone' => $phone],
-            [
-                'name' => (app()->getLocale() === 'fa' ? 'زبان‌آموز ' : 'Learner ').substr($phone, -4),
-                'role' => 'student',
-                'locale' => app()->getLocale(),
-                'is_active' => true,
-                'referral_code' => Str::upper(Str::random(8)),
-            ],
-        );
+        $existing = User::query()->where('phone', $phone)->first();
+        $registrationOpen = filter_var(site_setting('registration_open', '1'), FILTER_VALIDATE_BOOL);
+        if (! $existing && ! $registrationOpen) {
+            return back()->withErrors(['code' => __('Registration is currently closed for new accounts.')]);
+        }
+
+        $user = $existing ?: DB::transaction(function () use ($phone) {
+            return User::query()->firstOrCreate(
+                ['phone' => $phone],
+                [
+                    'name' => (app()->getLocale() === 'fa' ? 'زبان‌آموز ' : 'Learner ').substr($phone, -4),
+                    'role' => 'student',
+                    'locale' => app()->getLocale(),
+                    'is_active' => true,
+                    'referral_code' => Str::upper(Str::random(8)),
+                ],
+            );
+        });
         if ($user->referral_code === null) {
             $user->update(['referral_code' => Str::upper(Str::random(8))]);
         }
@@ -103,7 +111,6 @@ class OtpController extends Controller
         $request->session()->regenerate();
         $request->session()->forget('otp_phone');
         $user->update(['last_login_at' => now()]);
-        RateLimiter::clear('otp-send:'.$phone);
 
         return redirect()->intended(route('dashboard'))->with('status', __('Welcome back'));
     }

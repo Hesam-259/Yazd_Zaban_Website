@@ -112,6 +112,9 @@ class CommunityController extends Controller
 
     public function markAnswer(Request $request, string $slug, CommunityReply $reply)
     {
+        if (! feature_enabled('community')) {
+            abort(404);
+        }
         $post = CommunityPost::published()->where('slug', $slug)->firstOrFail();
         abort_if($reply->post_id !== $post->id, 404);
         $user = $request->user();

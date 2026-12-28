@@ -27,6 +27,7 @@
                 <p class="small muted">{{ __('No items yet.') }}</p>
             @endforelse
             <a class="btn btn-outline btn-sm" style="margin-top:.6rem" href="{{ route('teacher.submissions') }}">{{ __('Pending review') }}: {{ display_number($pendingSubmissions) }}</a>
+            <a class="btn btn-outline btn-sm" style="margin-top:.6rem" href="{{ route('teacher.exercise-attempts.index') }}">{{ __('Exercise grading') }}</a>
         </div>
     </div>
 </section>

@@ -4,9 +4,16 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\Category;
+use App\Models\Certificate;
 use App\Models\Chapter;
 use App\Models\Course;
+use App\Models\ExerciseAttempt;
+use App\Models\LearningResource;
 use App\Models\Lesson;
+use App\Models\LessonProgress;
+use App\Models\Order;
+use App\Models\Payment;
+use App\Models\Submission;
 use App\Models\User;
 use App\Services\AuditService;
 use Illuminate\Http\Request;
@@ -68,11 +75,20 @@ class CourseController extends Controller
 
     public function destroy(Course $course)
     {
-        if ($course->enrollments()->exists()) {
+        $hasHistory = $course->enrollments()->exists()
+            || Order::query()->where('orderable_type', Course::class)->where('orderable_id', $course->id)->exists()
+            || Payment::query()->whereHas('order', fn ($q) => $q->where('orderable_type', Course::class)->where('orderable_id', $course->id))->exists()
+            || Submission::query()->where('course_id', $course->id)->exists()
+            || ExerciseAttempt::query()->whereHas('exercise', fn ($q) => $q->where('course_id', $course->id))->exists()
+            || Certificate::query()->where('course_id', $course->id)->exists()
+            || LearningResource::query()->where('course_id', $course->id)->exists()
+            || LessonProgress::query()->where('course_id', $course->id)->exists();
+
+        if ($hasHistory) {
             $course->update(['status' => 'archived']);
             AuditService::log('admin.courses.archive', $course);
 
-            return redirect()->route('admin.courses.index')->with('status', __('This course has enrollments. It was archived instead of deleted.'));
+            return redirect()->route('admin.courses.index')->with('status', __('This course has enrollments, orders or learning history. It was archived instead of deleted.'));
         }
         AuditService::log('admin.courses.delete', $course);
         $course->delete();
@@ -253,8 +269,8 @@ class CourseController extends Controller
             'title' => ['required', 'string', 'max:200'],
             'type' => ['required', Rule::in(Lesson::TYPES)],
             'content' => ['nullable', 'string', 'max:100000'],
-            'media_url' => ['nullable', 'string', 'max:500'],
-            'attachment_path' => ['nullable', 'string', 'max:500'],
+            'media_url' => ['nullable', 'url:http,https', 'max:500'],
+            'attachment_path' => ['nullable', 'string', 'max:500', 'regex:/^(?!\/)(?!.*\.\.)[A-Za-z0-9_.\/-]+$/'],
             'duration_minutes' => ['required', 'integer', 'min:0', 'max:600'],
             'objectives' => ['nullable', 'string', 'max:2000'],
             'is_free_preview' => ['boolean'],

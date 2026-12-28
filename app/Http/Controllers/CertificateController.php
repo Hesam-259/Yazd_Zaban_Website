@@ -36,6 +36,7 @@ class CertificateController extends Controller
 
     public function print(string $code)
     {
+        abort_unless(feature_enabled('certificates'), 404);
         $certificate = $this->certificates->findValid($code);
         abort_unless($certificate, 404);
         $isOwner = auth()->check() && (auth()->id() === $certificate->user_id || auth()->user()->isAdmin());

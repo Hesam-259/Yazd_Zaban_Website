@@ -23,10 +23,13 @@
                 @if(($detail['correct'] ?? null) === true)<span class="badge badge-ok">{{ __('Correct') }}</span>@elseif(($detail['correct'] ?? null) === false)<span class="badge badge-err">{{ __('Incorrect') }}</span>@else<span class="badge badge-warn">{{ __('Pending review') }}</span>@endif
             </div>
             <div class="small">{{ __('Your answer') }}: <span dir="ltr">{{ $detail['given'] ?? '—' }}</span></div>
-            @if(($detail['correct'] ?? null) !== true)
+            @if($revealAnswers && ($detail['correct'] ?? null) !== true)
                 <div class="small">{{ __('Correct answer') }}: <span dir="ltr">{{ $question->correct_answer }}</span></div>
             @endif
-            @if($question->explanation)<div class="small muted" style="margin-top:.3rem">{{ __('Explanation') }}: {{ $question->explanation }}</div>@endif
+            @if($revealAnswers && $question->explanation)<div class="small muted" style="margin-top:.3rem">{{ __('Explanation') }}: {{ $question->explanation }}</div>@endif
+            @if(! $revealAnswers && $attempt->needs_manual_grading)
+                <div class="small muted" style="margin-top:.3rem">{{ __('Correct answers and explanations are hidden until review is complete.') }}</div>
+            @endif
         </div>
     @endforeach
     <a class="btn btn-outline" href="{{ route('exercises.show', $attempt->exercise->slug) }}">{{ __('Retake test') }}</a>

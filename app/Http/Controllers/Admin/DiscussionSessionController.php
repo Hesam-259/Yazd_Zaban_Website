@@ -3,7 +3,10 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Models\DiscussionSession;
+use App\Models\Order;
+use App\Models\Payment;
 use App\Models\User;
+use App\Services\AuditService;
 use App\Services\SchedulingService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
@@ -102,7 +105,7 @@ class DiscussionSessionController extends CrudController
             'starts_at' => ['required', 'date'],
             'ends_at' => ['required', 'date', 'after:starts_at'],
             'format' => ['required', 'in:online,in_person'],
-            'meeting_url' => ['nullable', 'url', 'max:500'],
+            'meeting_url' => ['nullable', 'url:http,https', 'max:500'],
             'location' => ['nullable', 'string', 'max:255'],
             'capacity' => ['required', 'integer', 'min:1', 'max:100'],
             'price' => ['nullable', 'integer', 'min:0'],
@@ -122,14 +125,43 @@ class DiscussionSessionController extends CrudController
         $data['price'] = $data['price'] ?? 0;
         $data['capacity'] = $data['capacity'] ?? 8;
         $data['created_by'] = $data['created_by'] ?? auth()->id();
-        if (! empty($data['teacher_id']) && ! empty($data['starts_at']) && ! empty($data['ends_at'])) {
-            app(SchedulingService::class)->assertNoConflict([
-                'teacher_id' => (int) $data['teacher_id'],
-                'starts_at' => $data['starts_at'],
-                'ends_at' => $data['ends_at'],
-            ], 'discussion', $record?->id, false);
-        }
 
         return $data;
+    }
+
+    public function store(Request $request)
+    {
+        $data = $this->normalize($request->validate($this->rules(null)), null, $request);
+        try {
+            $record = app(SchedulingService::class)->createDiscussionSession($data, false, false);
+        } catch (\RuntimeException $e) {
+            return back()->withInput()->withErrors(['record' => $e->getMessage()]);
+        }
+        AuditService::log($this->routePrefix().'.create', $record);
+
+        return redirect()->route($this->routePrefix().'.index')->with('status', __('Saved.'));
+    }
+
+    public function update(Request $request, string $id)
+    {
+        $existing = $this->model()::query()->findOrFail($id);
+        $data = $this->normalize($request->validate($this->rules($existing)), $existing, $request);
+        try {
+            $record = app(SchedulingService::class)->updateDiscussionSession($existing, $data, false, false);
+        } catch (\RuntimeException $e) {
+            return back()->withInput()->withErrors(['record' => $e->getMessage()]);
+        }
+        AuditService::log($this->routePrefix().'.update', $record);
+
+        return redirect()->route($this->routePrefix().'.index')->with('status', __('Saved.'));
+    }
+
+    protected function beforeDelete(Model $record): void
+    {
+        if ($record->registrations()->exists() || $record->records()->exists()
+            || Order::query()->where('orderable_type', DiscussionSession::class)->where('orderable_id', $record->id)->exists()
+            || Payment::query()->whereHas('order', fn ($q) => $q->where('orderable_type', DiscussionSession::class)->where('orderable_id', $record->id))->exists()) {
+            throw new \RuntimeException(__('This session has booking or payment history and cannot be deleted.'));
+        }
     }
 }

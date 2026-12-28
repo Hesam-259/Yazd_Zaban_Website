@@ -19,6 +19,9 @@ class PlacementService
         foreach ($questions as $q) {
             $max += (float) $q->points;
             $given = $answers[$q->id] ?? null;
+            if (! is_scalar($given)) {
+                $given = null;
+            }
             $correct = $given !== null && in_array(
                 $this->normalize((string) $given),
                 array_map(fn ($alt) => $this->normalize($alt), explode('|', (string) $q->correct_answer)),
@@ -55,7 +58,16 @@ class PlacementService
         if ($custom) {
             $decoded = json_decode($custom, true);
             if (is_array($decoded) && $decoded) {
-                $boundaries = $decoded;
+                $levels = config('yazd.levels');
+                $valid = [];
+                foreach ($decoded as $level => $min) {
+                    if (is_string($level) && in_array($level, $levels, true) && is_numeric($min) && (float) $min >= 0 && (float) $min <= 100) {
+                        $valid[$level] = (float) $min;
+                    }
+                }
+                if ($valid) {
+                    $boundaries = $valid;
+                }
             }
         }
         arsort($boundaries);

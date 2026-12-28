@@ -226,19 +226,28 @@ class SecurityAndFinanceTest extends TestCase
 
     // ---------- Payment attempts ----------
 
-    public function test_older_payment_attempt_callback_still_pays_order_and_duplicate_is_idempotent(): void
+    public function test_duplicate_initialization_is_blocked_and_older_callback_is_idempotent(): void
     {
         $course = Course::where('slug', 'b2-fluency')->firstOrFail();
         $service = app(PaymentService::class);
         $order = $service->createOrder($this->student, $course);
         $service->startPayment($order);
         $firstAuthority = $order->fresh()->authority;
-        $service->startPayment($order->fresh());
-        $secondAuthority = $order->fresh()->authority;
-        $this->assertNotSame($firstAuthority, $secondAuthority);
-        $this->assertSame(2, Payment::where('order_id', $order->id)->count());
 
-        // Callback from the older attempt must still pay the order.
+        // A repeated pay click must not create a second active attempt.
+        try {
+            $service->startPayment($order->fresh());
+            $this->fail('A second active payment attempt should be rejected.');
+        } catch (PaymentException) {
+        }
+        $this->assertSame(1, Payment::where('order_id', $order->id)->count());
+
+        // Simulate an older/newer pair already created before this safeguard existed.
+        $secondAuthority = 'TEST-'.$order->id.'-NEWER';
+        Payment::create(['order_id' => $order->id, 'gateway' => 'test', 'authority' => $secondAuthority, 'amount' => $order->total_amount, 'status' => 'initiated', 'expires_at' => now()->addMinutes(10)]);
+        $order->update(['authority' => $secondAuthority]);
+
+        // Callback from the older attempt still pays the order once.
         $paid = $service->handleCallback('test', ['Authority' => $firstAuthority, 'Status' => 'OK']);
         $this->assertSame('paid', $paid->status);
         $this->assertSame(1, Payment::where('order_id', $order->id)->where('status', 'verified')->count());
@@ -248,10 +257,11 @@ class SecurityAndFinanceTest extends TestCase
         $service->handleCallback('test', ['Authority' => $firstAuthority, 'Status' => 'OK']);
         $this->assertSame(1, Payment::where('order_id', $order->id)->where('status', 'verified')->count());
 
-        // A callback from the newer attempt after the order is paid does not grant access twice.
+        // A verified newer attempt after the order is paid is kept for reconciliation, not granted twice.
         $service->handleCallback('test', ['Authority' => $secondAuthority, 'Status' => 'OK']);
         $this->assertSame('paid', $order->fresh()->status);
         $this->assertSame(1, $this->student->enrollments()->where('course_id', $course->id)->count());
+        $this->assertDatabaseHas('payments', ['authority' => $secondAuthority, 'status' => 'reconciliation_required']);
     }
 
     public function test_failed_second_attempt_cannot_downgrade_paid_order(): void
@@ -261,11 +271,12 @@ class SecurityAndFinanceTest extends TestCase
         $order = $service->createOrder($this->student, $course);
         $service->startPayment($order);
         $oldAuthority = $order->fresh()->authority;
-        $service->startPayment($order->fresh());
+        $secondAuthority = 'TEST-'.$order->id.'-NEWER';
+        Payment::create(['order_id' => $order->id, 'gateway' => 'test', 'authority' => $secondAuthority, 'amount' => $order->total_amount, 'status' => 'initiated', 'expires_at' => now()->addMinutes(10)]);
         $service->handleCallback('test', ['Authority' => $oldAuthority, 'Status' => 'OK']);
         $this->assertSame('paid', $order->fresh()->status);
 
-        $service->handleCallback('test', ['Authority' => $order->fresh()->authority, 'Status' => 'NOK']);
+        $service->handleCallback('test', ['Authority' => $secondAuthority, 'Status' => 'NOK']);
         $this->assertSame('paid', $order->fresh()->status);
     }
 
@@ -511,8 +522,9 @@ class SecurityAndFinanceTest extends TestCase
     public function test_service_worker_policy_does_not_cache_private_paths(): void
     {
         $sw = file_get_contents(public_path('sw.js'));
-        $this->assertStringContainsString('yz-shell-v2', $sw);
+        $this->assertStringContainsString('yz-shell-v3', $sw);
         $this->assertStringContainsString('PRIVATE_PREFIXES', $sw);
+        $this->assertStringContainsString('x-public-cache', $sw);
         $this->assertStringContainsString('content-disposition', $sw);
         $this->assertStringContainsString('/orders', $sw);
         $this->assertStringContainsString('download|attachment|audio|print', $sw);

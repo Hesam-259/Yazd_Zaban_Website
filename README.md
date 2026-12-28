@@ -71,18 +71,27 @@ The account logs in with OTP (no default password). Use `--force` only to promot
 ## Security
 
 - Authorization is enforced on the server in controllers, middleware and route groups.
-- Paid resources need an active enrollment in the linked course (admins and the course teacher can also access). Paid resources without a course are admin-only. Paid course exercises need enrollment; exercises in unpublished courses are hidden.
-- Private files (resources, lesson attachments, submissions, media) use the private `local` disk and are served only through authorized controllers.
+- Paid resources need an active enrollment in the linked course (admins and the course teacher can also access). Paid resources without a course are admin-only. Unauthorized visitors see only the title, summary and purchase/enrollment link; paid body text, media URLs and downloads are hidden. Paid course exercises need enrollment; exercises in unpublished courses are hidden. Admin resource forms include a course selector.
+- Private files (resources, lesson attachments, submissions, media) use the private `local` disk and are served only through authorized controllers. Paid resources and lesson attachments have no public-disk fallback. Audio, video and documents uploaded in the media library default to private. Migration `2026_01_01_001200` copies legacy public paid files to private storage, keeps the originals as backup and writes a report to the log.
+- Direct lesson, progress and attachment routes check the `courses` feature flag, course publication and enrollment. Admin and the course teacher may preview unpublished courses; other teachers may not.
 - Lesson progress is computed on the server. A report can add only the elapsed wall-clock time plus a small grace window; seeking adds nothing.
-- All prices are stored in Toman. Zarinpal receives Rial (Toman x 10), converted only inside `ZarinpalGateway` on request and verify.
-- Every payment attempt is its own `Payment` row with its own authority. Callbacks look up the attempt, not the order. Duplicate callbacks are idempotent.
-- Coupons are reserved for pending orders and counted only after successful payment. Reservations expire with the order.
-- Refunds are requested, approved, rejected, processed or failed. Partial refunds keep access; full processed refunds revoke enrollment and certificates.
+- All prices are stored in Toman. Zarinpal v4 always receives Rial (Toman x 10), converted only inside `ZarinpalGateway` on request and verify. The gateway rejects any configured currency other than IRR instead of sending a mismatched amount.
+- Orders have an explicit state machine. Only `pending` orders are payable. Paid, refunded, cancelled and expired orders cannot be restarted; zero-value orders also check status and expiry before they become paid.
+- Every payment attempt is its own `Payment` row with its own authority. Initialization is serialized per order; a second active attempt is rejected. Callback verification claims the attempt in a short transaction, calls the provider outside row locks, then re-checks the order and entitlement before activation. Duplicate callbacks are idempotent.
+- A verified late or duplicate payment is never discarded: it is stored as `reconciliation_required`, administrators are notified, and no expired or cancelled booking/course is activated. Activation never creates a missing booking or reactivates a cancelled hold.
+- Coupons are reserved for pending orders and counted only after successful payment. Reservations expire with the order. Cancelling a pending booking also cancels its order and open payment attempts and releases the coupon reservation and seat hold.
+- Refunds use a strict state machine (`requested`, `approved`, `processing`, `processed`, `rejected`, `failed`). Outstanding requests reserve refundable amount, so concurrent or repeated requests cannot exceed the paid total. Processed refunds cannot move backwards. Partial refunds keep access; full processed refunds revoke enrollment, clear old completion and revoke certificates. Money is still returned manually in the gateway panel.
+- Exercises: attempts belong to one user and one exercise; finalized and graded attempts are immutable. Time limits and randomized question order are bound to the attempt on the server. Answer payloads are validated for unknown IDs, scalar values and length. Manual attempts do not satisfy course completion before a teacher or administrator grades them; grading is available in the teacher panel at `/teacher/exercise-attempts`. The 60% passing threshold applies only to graded attempts. Pending manual results hide answer keys and explanations.
+- Courses without a course teacher and all exercise attempts follow the documented rule: a course teacher, the exercise creator (if a teacher) or an administrator may grade.
+- Scheduling checks and writes share one transaction with a locked teacher row. Only published, non-cancelled records block a calendar. Capacity cannot be reduced below occupied seats, and records with bookings or payment history cannot be moved, unpublished or deleted.
+- Courses with enrollments, orders, payments, submissions, attempts, certificates, protected resources or progress are archived instead of hard-deleted. Class slots and discussions with booking, record or payment history cannot be deleted.
 - Phone number changes need an OTP sent to the new number.
-- The last active administrator cannot be deleted, deactivated or demoted. Users with orders cannot be deleted.
-- OTP codes are stored hashed. They have a time limit, a maximum number of attempts, resend cooldown and per-phone/IP rate limits.
+- The last active administrator cannot be deleted, deactivated or demoted. The check locks active administrator rows in one transaction. Users with orders cannot be deleted.
+- OTP codes are stored hashed and consumed atomically with a row lock. Verification limits are never cleared after a successful login, and the hourly send quota is not reset by login. Per-phone and per-IP send/verify limits, resend cooldown and maximum attempts apply.
+- `registration_open` controls new account creation after OTP proof. Existing users can still log in while registration is closed. The phone number is not disclosed before OTP verification.
 - All forms use CSRF tokens. Uploads are checked by extension and detected MIME type.
-- The service worker caches only static assets and an allowlist of public pages. It never caches private paths, downloads or responses with `Content-Disposition`.
+- The service worker (cache `yz-shell-v3`) uses a positive public-cache policy: it caches a response only when the server sends `X-Public-Cache: 1`. Anonymous public HTML pages receive that marker. Every authenticated or personalized response receives `X-Private-Response: 1` and `Cache-Control: private, no-store`, and is never cached. Old caches are deleted on activation.
+- Certificate issuance and printing require the `certificates` feature flag; historical public verification remains available. A revoked certificate is never revived: after a repurchase and fresh completion, a new code is issued and the old revoked code stays invalid.
 - Security headers (nosniff, frame options, referrer policy, permissions policy, HSTS, CSP in production) are added by middleware.
 - Audit logs record admin actions without secrets.
 
@@ -103,8 +112,10 @@ It runs `orders:expire` every minute (expires unpaid orders, releases seat and c
 
 ## Limitations
 
-- No browser end-to-end tests were run. Chromium was not available in the build environment. UI is checked by feature tests that render every page, not by a real browser.
+- No browser end-to-end tests were run. Chromium/Playwright was not available in the build environment. UI is checked by feature tests that render every page, not by a real browser. No automated test exercises clicking through the PWA account-switch scenario in a real browser.
+- MySQL/MariaDB was not installed in the build environment. Concurrency protections are implemented with transactions, row locks and database-backed cache locks, but were only exercised on SQLite in the automated suite.
 - No automated test checks JavaScript interactions (theme toggle animation, media player). Feature tests cover the server side of theme and progress.
+- Legacy paid resource files are copied to private storage by migration; originals on the public disk are kept as backup and must be removed manually after verification. Ambiguous media records are only logged in the migration report.
 - Certificates are HTML pages with print styles. Printing to PDF uses the browser print dialog.
 - Seeded courses, articles, resources and social links are demo data.
 - Payment and SMS need real credentials to work in production. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).

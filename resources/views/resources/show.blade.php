@@ -1,6 +1,6 @@
 @extends('layouts.app')
 @section('title', ($resource->meta_title ?: $resource->title).' | '.site_name())
-@section('meta_description', $resource->meta_description ?: \Illuminate\Support\Str::limit(strip_tags($resource->summary ?? $resource->body), 155))
+@section('meta_description', $resource->meta_description ?: \Illuminate\Support\Str::limit(strip_tags($resource->summary ?? ''), 155))
 @section('content')
 <section class="section container">
     <div class="detail-grid">
@@ -9,14 +9,25 @@
             <div class="row-between" style="margin-top:.8rem"><span class="badge badge-primary">{{ $resource->level ?? '—' }}</span><span class="chip">{{ \App\Models\LearningResource::TYPES[$resource->type] ?? $resource->type }}</span></div>
             <h1>{{ $resource->title }}</h1>
             @if($resource->summary)<p class="muted" style="font-size:1.05rem">{{ $resource->summary }}</p>@endif
-            @if($resource->media_url)
-                <p><a class="btn btn-outline" href="{{ $resource->media_url }}" rel="noopener" target="_blank">{{ __('View media') }}</a></p>
-            @endif
-            @if($resource->body)
-                <div class="prose prose-flow">{!! nl2br(e($resource->body)) !!}</div>
-            @endif
-            @if($resource->file_path)
-                <p style="margin-top:1.2rem"><a class="btn" href="{{ route('resources.download', $resource->slug) }}">{{ __('Download') }}</a> <span class="small muted">{{ display_number($resource->downloads) }} {{ __('Downloads') }}</span></p>
+            @if($canDownload)
+                @if($resource->media_url)
+                    <p><a class="btn btn-outline" href="{{ $resource->media_url }}" rel="noopener noreferrer" target="_blank">{{ __('View media') }}</a></p>
+                @endif
+                @if($resource->body)
+                    <div class="prose prose-flow">{!! nl2br(e($resource->body)) !!}</div>
+                @endif
+                @if($resource->file_path)
+                    <p style="margin-top:1.2rem"><a class="btn" href="{{ route('resources.download', $resource->slug) }}">{{ __('Download') }}</a> <span class="small muted">{{ display_number($resource->downloads) }} {{ __('Downloads') }}</span></p>
+                @endif
+            @else
+                <div class="alert">
+                    {{ __('This is a paid resource. Full content and files are available only to enrolled learners.') }}
+                    @if($resource->course)
+                        <a href="{{ route('courses.show', $resource->course->slug) }}">{{ __('View course') }}</a>
+                    @elseif(! auth()->check())
+                        <a href="{{ route('login') }}">{{ __('Login') }}</a>
+                    @endif
+                </div>
             @endif
         </article>
         <aside class="card stack">

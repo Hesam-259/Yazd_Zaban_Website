@@ -10,6 +10,7 @@ class ReviewController extends Controller
 {
     public function store(Request $request, Course $course)
     {
+        abort_unless(feature_enabled('courses'), 404);
         abort_unless($course->isPublished(), 404);
         $data = $request->validate([
             'rating' => ['required', 'integer', 'min:1', 'max:5'],

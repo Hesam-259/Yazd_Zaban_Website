@@ -79,7 +79,7 @@ class VocabularyWordController extends CrudController
             'example_en' => ['nullable', 'string', 'max:2000'],
             'synonyms' => ['nullable', 'string', 'max:255'],
             'antonyms' => ['nullable', 'string', 'max:255'],
-            'audio_url' => ['nullable', 'string', 'max:500'],
+            'audio_url' => ['nullable', 'url:http,https', 'max:500'],
             'position' => ['nullable', 'integer', 'min:0'],
         ];
     }

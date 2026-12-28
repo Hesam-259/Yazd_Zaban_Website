@@ -27,6 +27,10 @@ class SubmissionController extends Controller
         }
         $type = $request->input('type', $exercise && in_array($exercise->type, ['speaking', 'pronunciation'], true) ? 'speaking' : 'writing');
         abort_unless(in_array($type, ['writing', 'speaking'], true), 404);
+        if ($exercise) {
+            $expected = $this->expectedSubmissionType($exercise);
+            abort_unless($expected && $expected === $type, 404);
+        }
 
         return view('student.submissions.create', ['exercise' => $exercise, 'type' => $type]);
     }
@@ -45,6 +49,9 @@ class SubmissionController extends Controller
             $exercise = Exercise::query()->where('is_published', true)->find($data['exercise_id']);
             if (! $exercise || ! $enrollments->canAccessExercise($request->user(), $exercise)) {
                 return back()->withInput()->withErrors(['exercise_id' => __('You do not have access to this exercise.')]);
+            }
+            if ($this->expectedSubmissionType($exercise) !== $data['type']) {
+                return back()->withInput()->withErrors(['type' => __('The submission type does not match this exercise.')]);
             }
         }
         $audioPath = null;
@@ -71,6 +78,18 @@ class SubmissionController extends Controller
         return redirect()->route('submissions.show', $submission)->with('status', __('Saved.'));
     }
 
+    private function expectedSubmissionType(Exercise $exercise): ?string
+    {
+        if (in_array($exercise->type, ['speaking', 'pronunciation'], true)) {
+            return 'speaking';
+        }
+        if ($exercise->type === 'writing') {
+            return 'writing';
+        }
+
+        return null;
+    }
+
     public function show(Request $request, Submission $submission)
     {
         $user = $request->user();
@@ -88,7 +107,10 @@ class SubmissionController extends Controller
     {
         $user = $request->user();
         $allowed = $submission->user_id === $user->id || $user->isAdmin()
-            || ($user->isTeacher() && $submission->course && $submission->course->teacher_id === $user->id);
+            || ($user->isTeacher() && (
+                ($submission->course && $submission->course->teacher_id === $user->id)
+                || $submission->exercise?->course?->teacher_id === $user->id
+            ));
         abort_unless($allowed, 403);
         abort_unless($submission->audio_path && ! str_contains($submission->audio_path, '..'), 404);
         abort_unless(Storage::disk('local')->exists($submission->audio_path), 404);

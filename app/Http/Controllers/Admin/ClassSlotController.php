@@ -3,7 +3,10 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Models\ClassSlot;
+use App\Models\Order;
+use App\Models\Payment;
 use App\Models\User;
+use App\Services\AuditService;
 use App\Services\SchedulingService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
@@ -84,7 +87,7 @@ class ClassSlotController extends CrudController
             'capacity' => ['required', 'integer', 'min:1', 'max:100'],
             'price' => ['nullable', 'integer', 'min:0'],
             'location' => ['nullable', 'string', 'max:255'],
-            'meeting_url' => ['nullable', 'url', 'max:500'],
+            'meeting_url' => ['nullable', 'url:http,https', 'max:500'],
             'is_published' => ['nullable', 'boolean'],
         ];
     }
@@ -92,13 +95,43 @@ class ClassSlotController extends CrudController
     protected function prepareData(array $data, ?Model $record, Request $request): array
     {
         $data['price'] = $data['price'] ?? 0;
-        // Centralized conflict check: class, discussion and (for teacher self-booking) availability.
-        app(SchedulingService::class)->assertNoConflict([
-            'teacher_id' => (int) $data['teacher_id'],
-            'starts_at' => $data['starts_at'],
-            'ends_at' => $data['ends_at'],
-        ], 'class', $record?->id, false);
 
         return $data;
+    }
+
+    public function store(Request $request)
+    {
+        $data = $this->normalize($request->validate($this->rules(null)), null, $request);
+        try {
+            $record = app(SchedulingService::class)->createClassSlot($data, false, false);
+        } catch (\RuntimeException $e) {
+            return back()->withInput()->withErrors(['record' => $e->getMessage()]);
+        }
+        AuditService::log($this->routePrefix().'.create', $record);
+
+        return redirect()->route($this->routePrefix().'.index')->with('status', __('Saved.'));
+    }
+
+    public function update(Request $request, string $id)
+    {
+        $existing = $this->model()::query()->findOrFail($id);
+        $data = $this->normalize($request->validate($this->rules($existing)), $existing, $request);
+        try {
+            $record = app(SchedulingService::class)->updateClassSlot($existing, $data, false);
+        } catch (\RuntimeException $e) {
+            return back()->withInput()->withErrors(['record' => $e->getMessage()]);
+        }
+        AuditService::log($this->routePrefix().'.update', $record);
+
+        return redirect()->route($this->routePrefix().'.index')->with('status', __('Saved.'));
+    }
+
+    protected function beforeDelete(Model $record): void
+    {
+        if ($record->bookings()->exists()
+            || Order::query()->where('orderable_type', ClassSlot::class)->where('orderable_id', $record->id)->exists()
+            || Payment::query()->whereHas('order', fn ($q) => $q->where('orderable_type', ClassSlot::class)->where('orderable_id', $record->id))->exists()) {
+            throw new \RuntimeException(__('This class has booking or payment history and cannot be deleted.'));
+        }
     }
 }

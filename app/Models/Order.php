@@ -25,9 +25,13 @@ class Order extends Model
 
     public function refundableAmount(): int
     {
-        $processed = (int) $this->refunds()->where('status', 'processed')->sum('amount');
+        // Reserve money for processed refunds and for outstanding requests that can still
+        // become payable, so concurrent requests cannot over-allocate the paid amount.
+        $allocated = (int) $this->refunds()
+            ->whereIn('status', ['requested', 'approved', 'processing', 'processed'])
+            ->sum('amount');
 
-        return max(0, (int) $this->total_amount - $processed);
+        return max(0, (int) $this->total_amount - $allocated);
     }
 
     public function user()

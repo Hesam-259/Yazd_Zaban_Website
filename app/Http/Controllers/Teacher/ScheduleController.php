@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Teacher;
 use App\Http\Controllers\Controller;
 use App\Models\ClassSlot;
 use App\Models\DiscussionSession;
+use App\Models\Order;
 use App\Models\TeacherAvailability;
 use App\Services\AuditService;
 use App\Services\SchedulingService;
@@ -71,7 +72,7 @@ class ScheduleController extends Controller
             'capacity' => ['required', 'integer', 'min:1', 'max:100'],
             'price' => ['required', 'integer', 'min:0'],
             'location' => ['nullable', 'string', 'max:255'],
-            'meeting_url' => ['nullable', 'url', 'max:500'],
+            'meeting_url' => ['nullable', 'url:http,https', 'max:500'],
         ]);
         // Form input is in the site timezone; store UTC.
         $data['starts_at'] = local_to_utc($data['starts_at']);
@@ -83,15 +84,14 @@ class ScheduleController extends Controller
             return back()->withInput()->withErrors(['starts_at' => __('The start time must be in the future.')]);
         }
         try {
-            $this->scheduling->assertNoConflict([
-                'teacher_id' => $request->user()->id,
-                'starts_at' => $data['starts_at'],
-                'ends_at' => $data['ends_at'],
-            ], 'class', null, true);
+            $slot = $this->scheduling->createClassSlot(
+                $data + ['teacher_id' => $request->user()->id, 'is_published' => true],
+                true,
+                true,
+            );
         } catch (RuntimeException $e) {
             return back()->withInput()->withErrors(['starts_at' => $e->getMessage()]);
         }
-        $slot = ClassSlot::create($data + ['teacher_id' => $request->user()->id, 'is_published' => true]);
         AuditService::log('teacher.slot.create', $slot, ['starts_at' => $data['starts_at'], 'ends_at' => $data['ends_at']]);
 
         return back()->with('status', __('Saved.'));
@@ -100,8 +100,11 @@ class ScheduleController extends Controller
     public function destroySlot(Request $request, ClassSlot $slot)
     {
         abort_unless($slot->teacher_id === $request->user()->id, 403);
-        if ($slot->bookings()->whereIn('status', ClassSlot::OCCUPYING_STATUSES)->exists()) {
-            return back()->withErrors(['slot' => __('This class has active bookings and cannot be deleted.')]);
+        if ($slot->bookings()->exists()) {
+            return back()->withErrors(['slot' => __('This class has booking history and cannot be deleted.')]);
+        }
+        if (Order::query()->where('orderable_type', ClassSlot::class)->where('orderable_id', $slot->id)->exists()) {
+            return back()->withErrors(['slot' => __('This class has payment history and cannot be deleted.')]);
         }
         $slot->delete();
         AuditService::log('teacher.slot.delete', $slot, ['id' => $slot->id]);

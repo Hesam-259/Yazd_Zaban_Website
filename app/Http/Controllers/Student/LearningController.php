@@ -14,9 +14,17 @@ class LearningController extends Controller
 {
     public function __construct(private EnrollmentService $enrollments) {}
 
+    private function ensureCourseVisible(Request $request, Course $course): void
+    {
+        $user = $request->user();
+        $canPreview = $user && ($user->isAdmin() || ($user->isTeacher() && $course->teacher_id === $user->id));
+        abort_unless($course->isPublished() || $canPreview, 404);
+    }
+
     public function course(Request $request, Course $course)
     {
-        abort_unless($course->isPublished() || $request->user()->isAdmin(), 404);
+        abort_unless(feature_enabled('courses'), 404);
+        $this->ensureCourseVisible($request, $course);
         abort_unless($this->enrollments->hasAccess($request->user(), $course), 403);
         $course->load(['chapters.lessons', 'lessons', 'teacher']);
         $progressMap = LessonProgress::query()->where('user_id', $request->user()->id)->where('course_id', $course->id)->get()->keyBy('lesson_id');
@@ -33,7 +41,9 @@ class LearningController extends Controller
 
     public function lesson(Request $request, Course $course, Lesson $lesson)
     {
+        abort_unless(feature_enabled('courses'), 404);
         abort_unless($lesson->course_id === $course->id, 404);
+        $this->ensureCourseVisible($request, $course);
         $hasAccess = $this->enrollments->hasAccess($request->user(), $course);
         abort_unless($hasAccess || $lesson->is_free_preview, 403);
 
@@ -52,12 +62,15 @@ class LearningController extends Controller
             'prevLesson' => $index > 0 ? $ordered[$index - 1] : null,
             'nextLesson' => $index < $ordered->count() - 1 ? $ordered[$index + 1] : null,
             'exercises' => $lesson->exercises()->where('is_published', true)->get(),
+            'summary' => $this->enrollments->progressSummary($request->user(), $course),
         ]);
     }
 
     public function progress(Request $request, Course $course, Lesson $lesson)
     {
+        abort_unless(feature_enabled('courses'), 404);
         abort_unless($lesson->course_id === $course->id, 404);
+        $this->ensureCourseVisible($request, $course);
         $hasAccess = $this->enrollments->hasAccess($request->user(), $course);
         abort_unless($hasAccess || $lesson->is_free_preview, 403);
 
@@ -91,7 +104,9 @@ class LearningController extends Controller
 
     public function attachment(Request $request, Course $course, Lesson $lesson)
     {
+        abort_unless(feature_enabled('courses'), 404);
         abort_unless($lesson->course_id === $course->id, 404);
+        $this->ensureCourseVisible($request, $course);
         abort_unless($this->enrollments->hasAccess($request->user(), $course) || $lesson->is_free_preview, 403);
         abort_unless($lesson->downloadable && $lesson->attachment_path, 404);
         abort_if(str_contains($lesson->attachment_path, '..') || str_starts_with($lesson->attachment_path, '/'), 404);
@@ -99,11 +114,9 @@ class LearningController extends Controller
         if (Storage::disk('local')->exists($lesson->attachment_path)) {
             return Storage::disk('local')->download($lesson->attachment_path, basename($lesson->attachment_path), $headers);
         }
-        if (Storage::disk('public')->exists($lesson->attachment_path)) {
+        // Legacy public fallback is allowed only for free preview lessons.
+        if ($lesson->is_free_preview && Storage::disk('public')->exists($lesson->attachment_path)) {
             return Storage::disk('public')->download($lesson->attachment_path, basename($lesson->attachment_path), $headers);
-        }
-        if (is_file(public_path($lesson->attachment_path))) {
-            return response()->download(public_path($lesson->attachment_path), basename($lesson->attachment_path), $headers);
         }
         abort(404);
     }

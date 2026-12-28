@@ -7,8 +7,9 @@ use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
- * Production HTTP security headers. The CSP allows the inline theme script and
- * inline styles used by the existing Blade templates, and the site's own assets.
+ * Production HTTP security headers + explicit cache policy.
+ * Only anonymous public HTML responses get X-Public-Cache: 1.
+ * Every authenticated or personalized response is marked private and no-store.
  */
 class SecurityHeaders
 {
@@ -23,7 +24,6 @@ class SecurityHeaders
             'X-Frame-Options' => 'SAMEORIGIN',
         ];
 
-        // CSP is only added in production to keep local debugging and tooling simple.
         if (app()->isProduction() && ! $response->headers->has('Content-Security-Policy')) {
             $response->headers->set('Content-Security-Policy', implode('; ', [
                 "default-src 'self'",
@@ -49,6 +49,28 @@ class SecurityHeaders
             if (! $response->headers->has($name)) {
                 $response->headers->set($name, $value);
             }
+        }
+
+        $isHtml = str_contains((string) $response->headers->get('Content-Type', ''), 'text/html');
+        $privatePath = $request->is(
+            'admin/*', 'teacher/*', 'dashboard', 'learn/*', 'exercises*', 'submissions*', 'vocabulary*',
+            'bookings*', 'orders*', 'profile*', 'notifications*', 'messages*', 'my/*', 'payments/*',
+            'auth/*', 'logout', 'report', 'newsletter/*', 'certificates/*'
+        );
+        $hasSensitiveHeaders = $response->headers->has('Content-Disposition')
+            || $response->headers->has('Set-Cookie')
+            || $request->user() !== null
+            || $privatePath
+            || $request->isMethod('POST') || $request->isMethod('PUT') || $request->isMethod('PATCH') || $request->isMethod('DELETE');
+
+        if ($hasSensitiveHeaders) {
+            if (! $response->headers->has('Cache-Control') || ! str_contains((string) $response->headers->get('Cache-Control'), 'no-store')) {
+                $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
+            }
+            $response->headers->set('X-Private-Response', '1');
+            $response->headers->remove('X-Public-Cache');
+        } elseif ($request->isMethod('GET') && $response->isSuccessful() && $isHtml) {
+            $response->headers->set('X-Public-Cache', '1');
         }
 
         return $response;

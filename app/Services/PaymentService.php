@@ -19,6 +19,7 @@ use App\Services\Payment\PaymentManager;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class PaymentService
 {
@@ -78,18 +79,36 @@ class PaymentService
 
     public function createOrder(User $user, Model $item, ?string $couponCode = null): Order
     {
-        [$subtotal, $description] = $this->priceFor($item);
-        if ($subtotal <= 0) {
-            throw new PaymentException(__('payment.not_payable'));
-        }
-        if ($item instanceof Course && $user->enrollments()->where('course_id', $item->id)->where('status', 'active')->exists()) {
-            throw new PaymentException(__('payment.already_owned'));
-        }
-
         $ttl = max(5, (int) site_setting('order_payment_ttl_minutes', config('yazd.public_defaults.order_payment_ttl_minutes', 30)));
 
-        return DB::transaction(function () use ($user, $item, $subtotal, $description, $couponCode, $ttl) {
-            // Re-validate and reserve the coupon inside the transaction with a row lock.
+        return DB::transaction(function () use ($user, $item, $couponCode, $ttl) {
+            // Serialize checkout per user, then lock the item, so repeated clicks and tabs
+            // cannot create multiple payable orders for the same entitlement.
+            User::query()->whereKey($user->id)->lockForUpdate()->first();
+            $lockedItem = $item->newQuery()->lockForUpdate()->find($item->getKey());
+            if (! $lockedItem || ! $this->itemIsAvailable($lockedItem)) {
+                throw new PaymentException(__('payment.not_payable'));
+            }
+
+            [$subtotal, $description] = $this->priceFor($lockedItem);
+            if ($subtotal <= 0) {
+                throw new PaymentException(__('payment.not_payable'));
+            }
+            if ($lockedItem instanceof Course && $user->enrollments()->where('course_id', $lockedItem->id)->where('status', 'active')->exists()) {
+                throw new PaymentException(__('payment.already_owned'));
+            }
+
+            $existing = Order::query()
+                ->where('user_id', $user->id)
+                ->where('orderable_type', $lockedItem::class)
+                ->where('orderable_id', $lockedItem->getKey())
+                ->where('status', 'pending')
+                ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()))
+                ->exists();
+            if ($existing) {
+                throw new PaymentException(__('A payment for this item is already in progress.'));
+            }
+
             $coupon = null;
             $discount = 0;
             if ($couponCode) {
@@ -106,8 +125,8 @@ class PaymentService
             $order = Order::create([
                 'user_id' => $user->id,
                 'coupon_id' => $coupon?->id,
-                'orderable_type' => $item::class,
-                'orderable_id' => $item->getKey(),
+                'orderable_type' => $lockedItem::class,
+                'orderable_id' => $lockedItem->getKey(),
                 'description' => $description,
                 'amount' => $subtotal,
                 'discount_amount' => $discount,
@@ -146,6 +165,21 @@ class PaymentService
         throw new PaymentException(__('payment.not_payable'));
     }
 
+    private function itemIsAvailable(Model $item): bool
+    {
+        if ($item instanceof Course) {
+            return $item->isPublished();
+        }
+        if ($item instanceof DiscussionSession) {
+            return $item->isOpenForRegistration();
+        }
+        if ($item instanceof ClassSlot) {
+            return (bool) $item->is_published && $item->starts_at && ! $item->starts_at->isPast();
+        }
+
+        return false;
+    }
+
     /** Link the pending booking/registration hold to the order that pays for it. */
     private function attachBooking(Order $order): void
     {
@@ -166,63 +200,182 @@ class PaymentService
 
     public function startPayment(Order $order): array
     {
-        if (in_array($order->status, ['paid', 'refunded', 'partially_refunded'], true)) {
-            throw new PaymentException(__('payment.already_paid'));
-        }
-
-        // Zero-value orders (for example after a 100% coupon) never touch the gateway.
-        if ((int) $order->total_amount <= 0) {
-            $order = $this->completeZeroValueOrder($order);
-
-            return ['redirect_url' => route('orders.show', $order), 'authority' => null, 'zero' => true];
-        }
-
-        $gateway = $this->gateways->gateway();
-        if (! $gateway->isConfigured()) {
-            throw new PaymentException(__('payment.not_configured'));
-        }
-
         $ttl = max(5, (int) site_setting('order_payment_ttl_minutes', config('yazd.public_defaults.order_payment_ttl_minutes', 30)));
-        $init = $gateway->initiate($order);
 
-        DB::transaction(function () use ($order, $gateway, $init, $ttl) {
-            Payment::create([
-                'order_id' => $order->id,
+        $prepared = DB::transaction(function () use ($order, $ttl) {
+            $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+
+            if (in_array($locked->status, ['paid', 'partially_refunded', 'refunded'], true)) {
+                throw new PaymentException(__('payment.already_paid'));
+            }
+            if ($locked->status !== 'pending') {
+                throw new PaymentException(__('This order is not payable.'));
+            }
+            if ($locked->expires_at && $locked->expires_at->isPast()) {
+                $locked->update(['status' => 'expired']);
+                Payment::query()->where('order_id', $locked->id)->whereIn('status', ['initializing', 'initiated'])->update(['status' => 'expired']);
+                $this->releaseReservations($locked);
+
+                return ['expired' => true, 'order' => $locked->refresh()];
+            }
+
+            // Zero-value orders (for example after a 100% coupon) never touch the gateway.
+            if ((int) $locked->total_amount <= 0) {
+                return ['zero' => true, 'order' => $locked];
+            }
+
+            $gateway = $this->gateways->gateway();
+            if (! $gateway->isConfigured()) {
+                throw new PaymentException(__('payment.not_configured'));
+            }
+
+            // Expire stale attempts, then reject a new attempt while another one is active.
+            Payment::query()->where('order_id', $locked->id)
+                ->whereIn('status', ['initializing', 'initiated'])
+                ->whereNotNull('expires_at')
+                ->where('expires_at', '<', now())
+                ->update(['status' => 'expired']);
+
+            $active = Payment::query()
+                ->where('order_id', $locked->id)
+                ->whereIn('status', ['initializing', 'initiated', 'verifying'])
+                ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()))
+                ->exists();
+            if ($active) {
+                throw new PaymentException(__('A payment for this order is already in progress.'));
+            }
+
+            $payment = Payment::create([
+                'order_id' => $locked->id,
                 'gateway' => $gateway->name(),
+                'authority' => null,
+                'amount' => $locked->total_amount,
+                'status' => 'initializing',
+                'expires_at' => now()->addMinutes($ttl),
+            ]);
+
+            return ['zero' => false, 'order' => $locked, 'payment_id' => $payment->id, 'gateway' => $gateway];
+        });
+
+        if (! empty($prepared['expired'])) {
+            $this->bookings->promoteWaitlistForOrder($prepared['order']);
+            throw new PaymentException(__('This order has expired.'));
+        }
+        if (! empty($prepared['zero'])) {
+            $completed = $this->completeZeroValueOrder($prepared['order']);
+
+            return ['redirect_url' => route('orders.show', $completed), 'authority' => null, 'zero' => true];
+        }
+
+        $order = $prepared['order'];
+        $gateway = $prepared['gateway'];
+        $paymentId = $prepared['payment_id'];
+
+        // Slow external request runs OUTSIDE database transactions and row locks.
+        try {
+            $init = $gateway->initiate($order);
+        } catch (Throwable $e) {
+            $this->failInitialization($paymentId, (string) $e->getMessage());
+            throw $e instanceof PaymentException ? $e : new PaymentException(__('payment.init_failed'));
+        }
+
+        $finished = DB::transaction(function () use ($order, $paymentId, $init, $ttl) {
+            $payment = Payment::query()->lockForUpdate()->find($paymentId);
+            $locked = Order::query()->lockForUpdate()->find($order->id);
+            if (! $payment || ! $locked || $payment->status !== 'initializing' || $locked->status !== 'pending'
+                || ($locked->expires_at && $locked->expires_at->isPast())) {
+                if ($payment && $payment->status === 'initializing') {
+                    $payment->update(['status' => 'cancelled', 'payload' => ['reason' => 'order_not_payable_after_init']]);
+                }
+                if ($locked && $locked->status === 'pending' && $locked->expires_at && $locked->expires_at->isPast()) {
+                    $locked->update(['status' => 'expired']);
+                    $this->releaseReservations($locked);
+                }
+
+                return null;
+            }
+
+            $payment->update([
                 'authority' => $init['authority'],
-                'amount' => $order->total_amount,
                 'status' => 'initiated',
                 'expires_at' => now()->addMinutes($ttl),
             ]);
-            $order->update([
+            $locked->update([
                 'authority' => $init['authority'],
-                'status' => 'pending',
-                'expires_at' => $order->expires_at && $order->expires_at->isFuture() ? $order->expires_at : now()->addMinutes($ttl),
+                'expires_at' => now()->addMinutes($ttl),
             ]);
+
+            return $init;
         });
 
-        return $init;
+        if (! $finished) {
+            throw new PaymentException(__('payment.init_failed'));
+        }
+
+        return $finished;
+    }
+
+    private function failInitialization(int $paymentId, string $reason): void
+    {
+        $order = DB::transaction(function () use ($paymentId, $reason) {
+            $payment = Payment::query()->lockForUpdate()->find($paymentId);
+            if (! $payment || ! in_array($payment->status, ['initializing', 'initiated'], true)) {
+                return null;
+            }
+            $payment->update(['status' => 'failed', 'payload' => ['init_error' => $reason]]);
+            $order = Order::query()->lockForUpdate()->find($payment->order_id);
+            if ($order && $order->status === 'pending') {
+                $order->update(['status' => 'failed']);
+                $this->releaseReservations($order);
+            }
+
+            return $order;
+        });
+
+        if ($order) {
+            $this->bookings->promoteWaitlistForOrder($order);
+        }
     }
 
     /** Mark a zero-total order as paid without creating a fake gateway payment record. */
     public function completeZeroValueOrder(Order $order): Order
     {
-        $order = DB::transaction(function () use ($order) {
+        $outcome = DB::transaction(function () use ($order) {
             $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
             if ($locked->status === 'paid') {
-                return $locked;
+                return ['order' => $locked, 'changed' => false];
+            }
+            if ($locked->status !== 'pending') {
+                throw new PaymentException(__('This order is not payable.'));
             }
             if ((int) $locked->total_amount > 0) {
                 throw new PaymentException(__('payment.not_payable'));
             }
+            if ($locked->expires_at && $locked->expires_at->isPast()) {
+                $locked->update(['status' => 'expired']);
+                $this->releaseReservations($locked);
+
+                return ['order' => $locked->refresh(), 'changed' => false, 'expired' => true];
+            }
+            $eligibility = $this->evaluateActivation($locked);
+            if (! $eligibility['ok']) {
+                throw new PaymentException($eligibility['reason']);
+            }
+
             $locked->update(['status' => 'paid', 'reference' => 'ZERO-'.$locked->id, 'paid_at' => now()]);
             $this->consumeCoupon($locked);
             $this->activate($locked);
 
-            return $locked->refresh();
+            return ['order' => $locked->refresh(), 'changed' => true];
         });
 
-        if ($order->wasChanged('status')) {
+        if (! empty($outcome['expired'])) {
+            $this->bookings->promoteWaitlistForOrder($outcome['order']);
+            throw new PaymentException(__('This order has expired.'));
+        }
+
+        $order = $outcome['order'];
+        if (! empty($outcome['changed'])) {
             app(NotificationService::class)->send($order->user, __('notifications.payment_success_title'), __('notifications.payment_success_body', ['order' => $order->id]), route('dashboard'));
         }
 
@@ -230,8 +383,10 @@ class PaymentService
     }
 
     /**
-     * Handle the gateway callback. Idempotent and locked:
-     * the authority belongs to a Payment attempt, which leads to its Order.
+     * Handle a gateway callback safely:
+     * 1) claim the attempt in a short transaction;
+     * 2) verify with the provider outside row locks;
+     * 3) finalize in a transaction after re-checking all entitlements.
      */
     public function handleCallback(string $gatewayName, array $callback): Order
     {
@@ -246,83 +401,286 @@ class PaymentService
             throw new PaymentException(__('payment.invalid_callback'));
         }
 
-        $order = DB::transaction(function () use ($gatewayName, $gateway, $callback, $payment, $authority) {
-            $payment = Payment::query()->lockForUpdate()->findOrFail($payment->id);
-            $order = Order::query()->lockForUpdate()->findOrFail($payment->order_id);
+        $claim = DB::transaction(function () use ($payment, $gatewayName, $authority) {
+            $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+            $order = Order::query()->lockForUpdate()->findOrFail($locked->order_id);
 
-            // Already verified attempt: idempotent success.
-            if ($payment->status === 'verified') {
-                return $order;
-            }
-            // Order already paid by another attempt: never register a second payment or grant access twice.
-            if (in_array($order->status, ['paid', 'partially_refunded', 'refunded'], true)) {
-                $payment->update(['status' => 'superseded', 'payload' => ['note' => 'Order already paid']]);
-
-                return $order;
-            }
-            if ($payment->gateway !== $gatewayName || ! hash_equals((string) $payment->authority, $authority)) {
+            if ($locked->gateway !== $gatewayName || ! hash_equals((string) $locked->authority, $authority)) {
                 throw new PaymentException(__('payment.invalid_callback'));
             }
-
-            $result = $gateway->verify($order, $callback, $payment->authority);
-            if (! $result->success) {
-                $payment->update(['status' => 'failed', 'payload' => $result->raw]);
-                // A failed attempt never downgrades an order that another attempt already paid.
-                if ($order->status === 'pending') {
-                    $order->update(['status' => 'failed']);
-                    $this->releaseReservations($order);
-                    $this->bookings->promoteWaitlistForOrder($order);
-                }
-
-                return $order->refresh();
+            if ((int) $locked->amount !== (int) $order->total_amount) {
+                throw new PaymentException(__('payment.invalid_callback'));
+            }
+            if ($locked->status === 'verified' || ($locked->status === 'reconciliation_required' && $locked->verified_at)) {
+                return ['done' => true, 'order' => $order, 'payment_id' => $locked->id];
+            }
+            if ($locked->status === 'verifying' && $locked->updated_at && $locked->updated_at->gt(now()->subMinutes(2))) {
+                throw new PaymentException(__('Payment verification is already in progress.'));
             }
 
-            $payment->update([
-                'status' => 'verified',
-                'reference_id' => $result->reference,
-                'payload' => $result->raw,
-                'verified_at' => now(),
-            ]);
-            $order->update(['status' => 'paid', 'reference' => $result->reference, 'paid_at' => now()]);
-            $this->consumeCoupon($order);
-            $this->activate($order);
+            $previous = $locked->status;
+            $locked->update(['status' => 'verifying']);
 
-            return $order->refresh();
+            return ['proceed' => true, 'order' => $order, 'payment_id' => $locked->id, 'previous' => $previous];
         });
 
-        if ($order->status === 'paid' && $order->wasChanged('status')) {
+        if (! empty($claim['done'])) {
+            return $claim['order']->refresh();
+        }
+
+        $paymentId = $claim['payment_id'];
+        $order = $claim['order'];
+
+        try {
+            $result = $gateway->verify($order, $callback, $authority);
+        } catch (Throwable $e) {
+            DB::transaction(function () use ($paymentId, $claim, $e) {
+                $locked = Payment::query()->lockForUpdate()->find($paymentId);
+                if ($locked && $locked->status === 'verifying') {
+                    $locked->update(['status' => $claim['previous'], 'payload' => ['verify_error' => $e->getMessage()]]);
+                }
+            });
+            throw new PaymentException(__('payment.verify_failed'));
+        }
+
+        $outcome = DB::transaction(function () use ($paymentId, $result, $callback) {
+            $payment = Payment::query()->lockForUpdate()->findOrFail($paymentId);
+            $order = Order::query()->lockForUpdate()->findOrFail($payment->order_id);
+
+            if ($payment->status !== 'verifying') {
+                return ['order' => $order, 'notify_user' => false, 'promote' => false];
+            }
+
+            if (! $result->success) {
+                $payment->update(['status' => 'failed', 'payload' => $result->raw ?: ['callback' => $callback]]);
+
+                $otherActive = Payment::query()
+                    ->where('order_id', $order->id)
+                    ->where('id', '!=', $payment->id)
+                    ->whereIn('status', ['initializing', 'initiated', 'verifying'])
+                    ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()))
+                    ->exists();
+
+                $promote = false;
+                if ($order->status === 'pending' && ! $otherActive) {
+                    $expired = $order->expires_at && $order->expires_at->isPast();
+                    $order->update(['status' => $expired ? 'expired' : 'failed']);
+                    $this->releaseReservations($order);
+                    $promote = true;
+                }
+
+                return ['order' => $order->refresh(), 'notify_user' => false, 'promote' => $promote];
+            }
+
+            $eligibility = $this->evaluateActivation($order);
+
+            if (! $eligibility['ok']) {
+                $expired = $order->status === 'pending' && $order->expires_at && $order->expires_at->isPast();
+                if ($order->status === 'pending') {
+                    $order->update(['status' => $expired ? 'expired' : 'cancelled']);
+                }
+                if (in_array($order->status, ['cancelled', 'expired', 'failed'], true)) {
+                    $this->releaseReservations($order);
+                }
+                $payment->update([
+                    'status' => 'reconciliation_required',
+                    'reference_id' => $result->reference,
+                    'verified_at' => now(),
+                    'payload' => ['result' => $result->raw, 'reason' => $eligibility['reason'], 'late_callback' => true],
+                ]);
+                Log::warning('payment.reconciliation_required', ['order_id' => $order->id, 'payment_id' => $payment->id, 'reason' => $eligibility['reason']]);
+
+                return ['order' => $order->refresh(), 'notify_user' => false, 'notify_admin' => true, 'promote' => true, 'reason' => $eligibility['reason']];
+            }
+
+            try {
+                DB::transaction(function () use ($payment, $order, $result) {
+                    $payment->update([
+                        'status' => 'verified',
+                        'reference_id' => $result->reference,
+                        'payload' => $result->raw,
+                        'verified_at' => now(),
+                    ]);
+                    $order->update(['status' => 'paid', 'reference' => $result->reference, 'paid_at' => now()]);
+                    $this->consumeCoupon($order);
+                    $this->activate($order);
+                });
+
+                return ['order' => $order->refresh(), 'notify_user' => true, 'promote' => false];
+            } catch (Throwable $e) {
+                // Nested transaction rolled back entitlement changes. Keep the money evidence.
+                $order->refresh();
+                $payment->update([
+                    'status' => 'reconciliation_required',
+                    'reference_id' => $result->reference,
+                    'verified_at' => now(),
+                    'payload' => ['result' => $result->raw, 'reason' => 'activation_failed', 'error' => $e->getMessage()],
+                ]);
+                if ($order->status === 'pending') {
+                    $order->update(['status' => 'cancelled']);
+                    $this->releaseReservations($order);
+                }
+                Log::error('payment.activation_failed_after_verify', ['order_id' => $order->id, 'payment_id' => $payment->id, 'error' => $e->getMessage()]);
+
+                return ['order' => $order->refresh(), 'notify_user' => false, 'notify_admin' => true, 'promote' => true, 'reason' => 'activation_failed'];
+            }
+        });
+
+        $order = $outcome['order'];
+        if (! empty($outcome['promote'])) {
+            $this->bookings->promoteWaitlistForOrder($order);
+        }
+        if (! empty($outcome['notify_user'])) {
             app(NotificationService::class)->send($order->user, __('notifications.payment_success_title'), __('notifications.payment_success_body', ['order' => $order->id]), route('dashboard'));
+        }
+        if (! empty($outcome['notify_admin'])) {
+            $this->notifyAdmins(
+                __('Payment needs review'),
+                __('A verified payment for order :order needs manual review (:reason). Do not deliver the item until it is checked.', ['order' => $order->id, 'reason' => $outcome['reason'] ?? '']),
+                route('admin.orders.show', $order),
+            );
         }
 
         return $order;
     }
 
-    /** Grant the paid entitlement after server-side verification. */
-    public function activate(Order $order): void
+    /** Cancel an unpaid order and invalidate every open payment attempt. Idempotent. */
+    public function cancelOrder(Order $order, string $reason = 'cancelled'): Order
     {
-        $item = $order->orderable;
-        $user = $order->user;
+        $result = DB::transaction(function () use ($order, $reason) {
+            $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+            if (in_array($locked->status, ['paid', 'partially_refunded', 'refunded'], true)) {
+                throw new PaymentException(__('Paid orders cannot be cancelled.'));
+            }
+            if ($locked->status === 'cancelled') {
+                return ['order' => $locked, 'changed' => false];
+            }
+            $locked->update(['status' => 'cancelled']);
+            Payment::query()->where('order_id', $locked->id)
+                ->whereIn('status', ['initializing', 'initiated', 'verifying'])
+                ->update(['status' => 'cancelled']);
+            $this->releaseReservations($locked);
+
+            return ['order' => $locked->refresh(), 'changed' => true, 'reason' => $reason];
+        });
+
+        if (! empty($result['changed'])) {
+            Log::info('order.cancelled', ['order_id' => $result['order']->id, 'reason' => $reason]);
+            $this->bookings->promoteWaitlistForOrder($result['order']);
+        }
+
+        return $result['order'];
+    }
+
+    /** Evaluate whether the order can still grant its entitlement. Locks the item and hold rows. */
+    private function evaluateActivation(Order $order): array
+    {
+        if ($order->status !== 'pending') {
+            return ['ok' => false, 'reason' => 'order_'.$order->status];
+        }
+        if ($order->expires_at && $order->expires_at->isPast()) {
+            return ['ok' => false, 'reason' => 'order_expired'];
+        }
+
+        $item = $order->orderable()->lockForUpdate()->first();
+        if (! $item) {
+            return ['ok' => false, 'reason' => 'item_missing'];
+        }
 
         if ($item instanceof Course) {
+            return $item->isPublished()
+                ? ['ok' => true, 'reason' => '']
+                : ['ok' => false, 'reason' => 'course_unavailable'];
+        }
+
+        if ($item instanceof DiscussionSession) {
+            if (! $item->isOpenForRegistration()) {
+                return ['ok' => false, 'reason' => 'session_unavailable'];
+            }
+            $registration = DiscussionRegistration::query()
+                ->where('discussion_session_id', $item->id)
+                ->where('user_id', $order->user_id)
+                ->where('order_id', $order->id)
+                ->where('status', 'pending_payment')
+                ->lockForUpdate()
+                ->first();
+            if (! $registration) {
+                return ['ok' => false, 'reason' => 'registration_not_eligible'];
+            }
+            if ($item->occupiedCount() > (int) $item->capacity) {
+                return ['ok' => false, 'reason' => 'capacity_exceeded'];
+            }
+
+            return ['ok' => true, 'reason' => ''];
+        }
+
+        if ($item instanceof ClassSlot) {
+            if (! $item->is_published || ! $item->starts_at || $item->starts_at->isPast()) {
+                return ['ok' => false, 'reason' => 'class_unavailable'];
+            }
+            $booking = ClassBooking::query()
+                ->where('class_slot_id', $item->id)
+                ->where('user_id', $order->user_id)
+                ->where('order_id', $order->id)
+                ->where('status', 'pending_payment')
+                ->lockForUpdate()
+                ->first();
+            if (! $booking) {
+                return ['ok' => false, 'reason' => 'booking_not_eligible'];
+            }
+            if ($item->occupiedCount() > (int) $item->capacity) {
+                return ['ok' => false, 'reason' => 'capacity_exceeded'];
+            }
+
+            return ['ok' => true, 'reason' => ''];
+        }
+
+        return ['ok' => false, 'reason' => 'unknown_item'];
+    }
+
+    /** Grant the paid entitlement after server-side verification. Never creates a cancelled hold. */
+    public function activate(Order $order): void
+    {
+        $item = $order->orderable()->lockForUpdate()->first();
+        $user = $order->user;
+        if (! $item || ! $user) {
+            throw new PaymentException(__('The order item is not available.'));
+        }
+
+        if ($item instanceof Course) {
+            if (! $item->isPublished()) {
+                throw new PaymentException(__('The course is not available.'));
+            }
             $this->enrollments->enroll($user, $item, 'purchase');
             $this->completeReferral($user);
         } elseif ($item instanceof DiscussionSession) {
             $registration = DiscussionRegistration::query()
-                ->where('discussion_session_id', $item->id)->where('user_id', $user->id)->first();
+                ->where('discussion_session_id', $item->id)->where('user_id', $user->id)
+                ->where('order_id', $order->id)->where('status', 'pending_payment')->lockForUpdate()->first();
             if (! $registration) {
-                $registration = $this->bookings->bookDiscussion($user, $item);
+                throw new PaymentException(__('The booking is not eligible for confirmation.'));
             }
-            $registration->update(['order_id' => $order->id]);
-            $this->bookings->confirmAfterPayment($registration);
+            if (! $item->isOpenForRegistration() || $item->occupiedCount() > (int) $item->capacity) {
+                throw new PaymentException(__('The booking is not eligible for confirmation.'));
+            }
+            $registration->update(['status' => 'confirmed', 'payment_status' => 'paid']);
+            AuditService::log('booking.confirm', $registration, ['order_id' => $order->id, 'user_id' => $user->id]);
             $this->completeReferral($user);
         } elseif ($item instanceof ClassSlot) {
-            $booking = ClassBooking::query()->where('class_slot_id', $item->id)->where('user_id', $user->id)->first();
+            $booking = ClassBooking::query()
+                ->where('class_slot_id', $item->id)->where('user_id', $user->id)
+                ->where('order_id', $order->id)->where('status', 'pending_payment')->lockForUpdate()->first();
             if (! $booking) {
-                $booking = $this->bookings->bookClass($user, $item);
+                throw new PaymentException(__('The booking is not eligible for confirmation.'));
             }
-            $booking->update(['order_id' => $order->id]);
-            $this->bookings->confirmAfterPayment($booking);
+            if (! $item->is_published || $item->starts_at->isPast() || $item->occupiedCount() > (int) $item->capacity) {
+                throw new PaymentException(__('The booking is not eligible for confirmation.'));
+            }
+            $booking->update(['status' => 'confirmed', 'payment_status' => 'paid']);
+            AuditService::log('booking.confirm', $booking, ['order_id' => $order->id, 'user_id' => $user->id]);
             $this->completeReferral($user);
+        } else {
+            throw new PaymentException(__('payment.not_payable'));
         }
     }
 
@@ -330,7 +688,7 @@ class PaymentService
     public function consumeCoupon(Order $order): void
     {
         $reservation = CouponReservation::query()->where('order_id', $order->id)->lockForUpdate()->first();
-        if ($reservation && ! $reservation->consumed_at) {
+        if ($reservation && ! $reservation->consumed_at && ! $reservation->released_at) {
             $coupon = Coupon::query()->lockForUpdate()->find($reservation->coupon_id);
             if ($coupon) {
                 $coupon->increment('used_count');
@@ -366,7 +724,7 @@ class PaymentService
                     return false;
                 }
                 $locked->update(['status' => 'expired']);
-                Payment::query()->where('order_id', $locked->id)->where('status', 'initiated')->update(['status' => 'expired']);
+                Payment::query()->where('order_id', $locked->id)->whereIn('status', ['initializing', 'initiated'])->update(['status' => 'expired']);
                 $this->releaseReservations($locked);
                 $this->bookings->promoteWaitlistForOrder($locked);
 
@@ -378,7 +736,6 @@ class PaymentService
             }
         }
 
-        // Also expire abandoned payment attempts that belong to orders that are no longer pending.
         Payment::query()->where('status', 'initiated')->whereNotNull('expires_at')->where('expires_at', '<', now())->update(['status' => 'expired']);
 
         return $count;
@@ -397,7 +754,7 @@ class PaymentService
                 throw new PaymentException(__('Refund amount must be between 1 and :max.', ['max' => number_format($remaining)]));
             }
 
-            return Refund::create([
+            $refund = Refund::create([
                 'order_id' => $locked->id,
                 'requested_by' => $requester?->id ?? $locked->user_id,
                 'processed_by' => $processor?->id,
@@ -405,12 +762,15 @@ class PaymentService
                 'reason' => $reason,
                 'status' => 'requested',
             ]);
+            AuditService::log('refund.request', $refund, ['order_id' => $locked->id, 'amount' => $amount]);
+
+            return $refund;
         });
     }
 
     /**
-     * Update a refund state. Money is returned manually in the gateway panel; only "processed"
-     * updates the order/enrollment and notifies the user. Full processed refunds revoke access.
+     * Update a refund state with a strict state machine. Money is returned manually in the
+     * gateway panel; only "processed" updates the order/enrollment and notifies the user.
      */
     public function updateRefund(Refund $refund, string $status, ?User $processor = null): Refund
     {
@@ -422,12 +782,35 @@ class PaymentService
             $refund = Refund::query()->lockForUpdate()->findOrFail($refund->id);
             $order = Order::query()->lockForUpdate()->findOrFail($refund->order_id);
 
+            if ($refund->status === $status) {
+                return ['refund' => $refund, 'order' => $order, 'notify' => false, 'changed' => false];
+            }
+            $allowed = [
+                'requested' => ['approved', 'rejected', 'processing', 'processed'],
+                'approved' => ['processing', 'rejected', 'processed'],
+                'processing' => ['processed', 'failed'],
+                'failed' => ['processing', 'rejected'],
+                'processed' => [],
+                'rejected' => [],
+            ];
+            if (! in_array($status, $allowed[$refund->status] ?? [], true)) {
+                throw new PaymentException(__('Invalid refund status transition.'));
+            }
+
+            if ($status === 'processed') {
+                $otherProcessed = (int) Refund::query()->where('order_id', $order->id)->where('status', 'processed')->where('id', '!=', $refund->id)->sum('amount');
+                if ($otherProcessed + (int) $refund->amount > (int) $order->total_amount) {
+                    throw new PaymentException(__('Refund total exceeds the paid amount.'));
+                }
+            }
+
+            $fromStatus = $refund->status;
             $data = ['status' => $status, 'processed_by' => $processor?->id ?? $refund->processed_by];
             if ($status === 'processed') {
                 $data['processed_at'] = $refund->processed_at ?? now();
             }
             $refund->update($data);
-            $notify = false;
+            AuditService::log('refund.status', $refund, ['order_id' => $order->id, 'from' => $fromStatus, 'to' => $status]);
 
             if ($status === 'processed') {
                 $processedTotal = (int) Refund::query()->where('order_id', $order->id)->where('status', 'processed')->sum('amount');
@@ -446,22 +829,19 @@ class PaymentService
                                 ->update(['status' => 'cancelled', 'cancelled_at' => now()]);
                         }
                     }
-                    // Waitlist can move up when a refunded seat is released.
                     if ($order->orderable instanceof ClassSlot || $order->orderable instanceof DiscussionSession) {
                         app(BookingService::class)->promoteWaitlist($order->orderable);
                     }
                 }
-                $notify = true;
-            } elseif ($status === 'rejected' || $status === 'failed') {
-                // Keep the order state unchanged; the refund is simply not processed.
+
+                return ['refund' => $refund->refresh(), 'order' => $order->refresh(), 'notify' => true, 'changed' => true];
             }
 
-            return [$refund->refresh(), $notify];
+            return ['refund' => $refund->refresh(), 'order' => $order, 'notify' => false, 'changed' => true];
         });
 
-        [$refund, $notify] = $result;
-        if ($notify) {
-            $order = $refund->order;
+        if (! empty($result['changed']) && $result['refund']->status === 'processed') {
+            $order = $result['order'];
             app(NotificationService::class)->send(
                 $order->user,
                 __('Refund processed'),
@@ -470,7 +850,7 @@ class PaymentService
             );
         }
 
-        return $refund;
+        return $result['refund'];
     }
 
     protected function completeReferral(User $user): void
@@ -480,5 +860,13 @@ class PaymentService
             'completed_at' => now(),
             'reward_note' => site_setting('referral_reward_note'),
         ]);
+    }
+
+    private function notifyAdmins(string $title, string $body, ?string $url = null): void
+    {
+        $admins = User::query()->where('role', 'admin')->where('is_active', true)->get();
+        foreach ($admins as $admin) {
+            app(NotificationService::class)->send($admin, $title, $body, $url);
+        }
     }
 }

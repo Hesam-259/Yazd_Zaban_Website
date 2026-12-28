@@ -8,6 +8,7 @@ use App\Models\Lesson;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class ExerciseController extends CrudController
 {
@@ -86,7 +87,7 @@ class ExerciseController extends CrudController
             'difficulty' => ['required', 'in:easy,medium,hard'],
             'instructions' => ['nullable', 'string', 'max:5000'],
             'passage' => ['nullable', 'string', 'max:50000'],
-            'media_url' => ['nullable', 'string', 'max:500'],
+            'media_url' => ['nullable', 'url:http,https', 'max:500'],
             'time_limit_minutes' => ['nullable', 'integer', 'min:1', 'max:300'],
             'randomized' => ['nullable', 'boolean'],
             'is_published' => ['nullable', 'boolean'],
@@ -95,6 +96,17 @@ class ExerciseController extends CrudController
 
     protected function prepareData(array $data, ?Model $record, Request $request): array
     {
+        $courseId = ! empty($data['course_id']) ? (int) $data['course_id'] : null;
+        $lessonId = ! empty($data['lesson_id']) ? (int) $data['lesson_id'] : null;
+        $data['course_id'] = $courseId;
+        $data['lesson_id'] = $lessonId;
+        if ($lessonId) {
+            $lessonCourseId = Lesson::query()->whereKey($lessonId)->value('course_id');
+            if (! $courseId || (int) $lessonCourseId !== $courseId) {
+                throw ValidationException::withMessages(['lesson_id' => __('The selected lesson must belong to the selected course.')]);
+            }
+        }
+
         $data['slug'] = Exercise::uniqueSlug($data['title'], $record?->id);
         $data['created_by'] = $data['created_by'] ?? auth()->id();
 

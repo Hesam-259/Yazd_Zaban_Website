@@ -20,6 +20,7 @@ class EnrollmentController extends Controller
 
     public function store(Request $request, Course $course)
     {
+        abort_unless(feature_enabled('courses'), 404);
         abort_unless($course->isPublished(), 404);
         $user = $request->user();
         if ($this->enrollments->hasAccess($user, $course)) {

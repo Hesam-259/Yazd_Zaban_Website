@@ -76,6 +76,9 @@ class CourseController extends Controller
 
     public function show(Request $request, string $slug)
     {
+        if (! feature_enabled('courses')) {
+            abort(404);
+        }
         $course = Course::published()->where('slug', $slug)
             ->with(['teacher', 'category', 'chapters.lessons', 'lessons'])
             ->withCount(['enrollments as students_count' => fn ($q) => $q->where('status', 'active')])
