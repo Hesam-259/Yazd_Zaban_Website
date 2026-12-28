@@ -63,6 +63,7 @@ class CommunityController extends Controller
         while (CommunityPost::where('slug', $slug)->exists()) {
             $slug = $base.'-'.Str::lower(Str::random(5));
         }
+        $requireApproval = filter_var(site_setting('community_require_approval', config('yazd.public_defaults.community_require_approval', '1')), FILTER_VALIDATE_BOOL);
         $post = CommunityPost::create([
             'user_id' => $request->user()->id,
             'title' => $data['title'],
@@ -70,9 +71,13 @@ class CommunityController extends Controller
             'body' => $data['body'],
             'category' => $data['category'],
             'type' => $data['type'],
-            'status' => 'published',
+            'status' => $requireApproval ? 'pending' : 'published',
         ]);
         AuditService::log('community.post.create', $post);
+
+        if ($requireApproval) {
+            return redirect()->route('community.index')->with('status', __('Your post was sent for review and will be published after approval.'));
+        }
 
         return redirect()->route('community.show', $post->slug)->with('status', __('Saved.'));
     }
@@ -89,14 +94,18 @@ class CommunityController extends Controller
             $parent = CommunityReply::query()->where('post_id', $post->id)->find($data['parent_id']);
             $parentId = $parent?->id;
         }
-        CommunityReply::create([
+        $requireApproval = filter_var(site_setting('community_require_approval', config('yazd.public_defaults.community_require_approval', '1')), FILTER_VALIDATE_BOOL);
+        $reply = CommunityReply::create([
             'post_id' => $post->id,
             'user_id' => $request->user()->id,
             'parent_id' => $parentId,
             'body' => $data['body'],
-            'status' => 'published',
+            'status' => $requireApproval ? 'pending' : 'published',
         ]);
-        $post->increment('replies_count');
+        if (! $requireApproval) {
+            $post->increment('replies_count');
+        }
+        AuditService::log('community.reply.create', $reply);
 
         return redirect()->route('community.show', $post->slug)->with('status', __('Saved.'));
     }
@@ -130,18 +139,48 @@ class CommunityController extends Controller
             'message' => Message::class,
         ];
         $class = $map[$data['reportable_type']];
-        if (! $class::query()->whereKey($data['reportable_id'])->exists()) {
+        $target = $class::query()->whereKey($data['reportable_id'])->first();
+        if (! $target || ! $this->mayReport($request->user(), $target)) {
             abort(404);
         }
-        Report::create([
-            'reporter_id' => $request->user()?->id,
+        $duplicate = Report::query()
+            ->where('reporter_id', $request->user()->id)
+            ->where('reportable_type', $class)
+            ->where('reportable_id', $target->getKey())
+            ->where('status', 'open')
+            ->exists();
+        if ($duplicate) {
+            return back()->with('status', __('You already reported this item. Our team will review it.'));
+        }
+        $report = Report::create([
+            'reporter_id' => $request->user()->id,
             'reportable_type' => $class,
-            'reportable_id' => $data['reportable_id'],
+            'reportable_id' => $target->getKey(),
             'reason' => $data['reason'],
             'details' => $data['details'] ?? null,
             'status' => 'open',
         ]);
+        AuditService::log('community.report', $report);
 
         return back()->with('status', __('Reported. Thank you.'));
+    }
+
+    /** A user may report published content, or a message they are part of. */
+    private function mayReport($user, $target): bool
+    {
+        if ($target instanceof CommunityPost) {
+            return $target->status === 'published';
+        }
+        if ($target instanceof CommunityReply) {
+            return $target->status === 'published' && $target->post && $target->post->status === 'published';
+        }
+        if ($target instanceof ArticleComment) {
+            return $target->status === 'approved';
+        }
+        if ($target instanceof Message) {
+            return $target->conversation && $target->conversation->involves($user->id);
+        }
+
+        return false;
     }
 }

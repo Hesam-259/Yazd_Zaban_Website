@@ -6,7 +6,14 @@ use Illuminate\Database\Eloquent\Model;
 
 class Refund extends Model
 {
-    protected $fillable = ['order_id', 'requested_by', 'processed_by', 'amount', 'reason', 'status'];
+    protected $fillable = ['order_id', 'requested_by', 'processed_by', 'amount', 'reason', 'status', 'processed_at'];
+
+    protected function casts(): array
+    {
+        return ['processed_at' => 'datetime'];
+    }
+
+    public const STATUSES = ['requested', 'approved', 'processing', 'rejected', 'processed', 'failed'];
 
     public function order()
     {

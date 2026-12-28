@@ -26,7 +26,7 @@
                         @endforeach
                     </select>
                 @elseif($type === 'datetime-local')
-                    <input id="{{ $name }}" type="datetime-local" name="{{ $name }}" value="{{ $value ? \Illuminate\Support\Carbon::parse($value)->format('Y-m-d\TH:i') : '' }}">
+                    <input id="{{ $name }}" type="datetime-local" name="{{ $name }}" value="{{ $value ? utc_to_local_input($value) : '' }}">
                 @else
                     <input id="{{ $name }}" type="{{ in_array($type, ['number', 'email', 'url'], true) ? $type : 'text' }}" name="{{ $name }}" value="{{ $value }}" @if($type === 'number') step="any" @endif @if(! empty($field['required'])) required @endif>
                 @endif

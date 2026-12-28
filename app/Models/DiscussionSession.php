@@ -45,14 +45,22 @@ class DiscussionSession extends Model
         return $this->finalPrice() === 0;
     }
 
+    /** Registration statuses that occupy a seat, shared by all capacity displays and checks. */
+    public const OCCUPYING_STATUSES = ['confirmed', 'pending_payment'];
+
+    public function occupiedCount(): int
+    {
+        return $this->registrations()->whereIn('status', self::OCCUPYING_STATUSES)->count();
+    }
+
     public function confirmedCount(): int
     {
-        return $this->registrations()->whereIn('status', ['confirmed'])->count();
+        return $this->occupiedCount();
     }
 
     public function seatsLeft(): int
     {
-        return max(0, $this->capacity - $this->confirmedCount());
+        return max(0, $this->capacity - $this->occupiedCount());
     }
 
     public function isOpenForRegistration(): bool

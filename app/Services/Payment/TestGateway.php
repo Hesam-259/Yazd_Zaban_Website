@@ -30,14 +30,15 @@ class TestGateway implements PaymentGateway
         ];
     }
 
-    public function verify(Order $order, array $callback): PaymentResult
+    public function verify(Order $order, array $callback, ?string $expectedAuthority = null): PaymentResult
     {
         $authority = (string) ($callback['Authority'] ?? '');
         $status = (string) ($callback['Status'] ?? '');
-        if ($status !== 'OK' || ! hash_equals((string) $order->authority, $authority)) {
+        $expected = $expectedAuthority ?? (string) $order->authority;
+        if ($status !== 'OK' || ! hash_equals($expected, $authority)) {
             return new PaymentResult(false, null, 'Test payment was not approved.', ['callback' => $callback]);
         }
 
-        return new PaymentResult(true, 'TESTREF-'.$order->id, null, ['callback' => $callback]);
+        return new PaymentResult(true, 'TESTREF-'.$order->id.'-'.substr($authority, -4), null, ['callback' => $callback]);
     }
 }

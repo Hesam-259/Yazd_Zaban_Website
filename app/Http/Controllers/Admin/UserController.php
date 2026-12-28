@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Models\User;
+use App\Services\AuditService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
@@ -92,10 +93,37 @@ class UserController extends CrudController
         return $data;
     }
 
+    /** Keep at least one active administrator. Runs inside the update transaction with a row lock. */
+    protected function beforeUpdate(Model $record, array $data): void
+    {
+        $wasActiveAdmin = $record->role === 'admin' && $record->is_active;
+        $staysActiveAdmin = ($data['role'] ?? $record->role) === 'admin' && (bool) ($data['is_active'] ?? $record->is_active);
+        if ($wasActiveAdmin && ! $staysActiveAdmin) {
+            $otherActiveAdmins = User::query()
+                ->where('role', 'admin')->where('is_active', true)->where('id', '!=', $record->id)->exists();
+            if (! $otherActiveAdmins) {
+                throw new \RuntimeException(__('The last active administrator cannot be deactivated or changed to another role.'));
+            }
+        }
+        if (($data['role'] ?? null) !== null && $data['role'] !== $record->role) {
+            AuditService::log('admin.user.role.change', $record, ['from' => $record->role, 'to' => $data['role']]);
+        }
+    }
+
     protected function beforeDelete(Model $record): void
     {
         if ($record->id === auth()->id()) {
             throw new \RuntimeException(__('You cannot delete your own account.'));
+        }
+        if ($record->role === 'admin' && $record->is_active) {
+            $otherActiveAdmins = User::query()
+                ->where('role', 'admin')->where('is_active', true)->where('id', '!=', $record->id)->exists();
+            if (! $otherActiveAdmins) {
+                throw new \RuntimeException(__('The last active administrator cannot be deleted.'));
+            }
+        }
+        if ($record->orders()->exists()) {
+            throw new \RuntimeException(__('This user has orders and cannot be deleted. Deactivate the account instead.'));
         }
     }
 

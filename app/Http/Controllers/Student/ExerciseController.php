@@ -15,7 +15,29 @@ class ExerciseController extends Controller
 
     public function index(Request $request)
     {
+        if (! feature_enabled('courses')) {
+            abort(404);
+        }
+        $user = $request->user();
         $query = Exercise::query()->where('is_published', true)->with('course');
+
+        if (! $user->isAdmin()) {
+            $query->where(function ($q) use ($user) {
+                // Standalone exercises are open to all active users.
+                $q->whereNull('course_id')
+                    // Exercises in a published course need course access, unless the user is its teacher.
+                    ->orWhere(function ($sub) use ($user) {
+                        $sub->whereHas('course', function ($c) use ($user) {
+                            $c->where('status', 'published');
+                            if (! $user->isTeacher()) {
+                                $c->whereIn('id', $user->enrollments()->where('status', 'active')->select('course_id'));
+                            }
+                        });
+                    })
+                    ->orWhereHas('course', fn ($c) => $c->where('status', 'published')->where('teacher_id', $user->id));
+            });
+        }
+
         if (in_array($request->input('type'), array_keys(Exercise::TYPES), true)) {
             $query->where('type', $request->input('type'));
         }
@@ -31,7 +53,10 @@ class ExerciseController extends Controller
 
     public function show(Request $request, Exercise $exercise)
     {
-        abort_unless($exercise->is_published || $request->user()->hasRole('admin'), 404);
+        if (! feature_enabled('courses')) {
+            abort(404);
+        }
+        abort_unless($this->enrollments->canAccessExercise($request->user(), $exercise), 404);
         $questions = $exercise->questions()->get();
         if ($exercise->randomized) {
             $questions = $questions->shuffle()->values();
@@ -47,7 +72,10 @@ class ExerciseController extends Controller
 
     public function submit(Request $request, Exercise $exercise)
     {
-        abort_unless($exercise->is_published, 404);
+        if (! feature_enabled('courses')) {
+            abort(404);
+        }
+        abort_unless($this->enrollments->canAccessExercise($request->user(), $exercise), 404);
         $data = $request->validate([
             'answers' => ['nullable', 'array'],
             'attempt_id' => ['nullable', 'integer'],
@@ -59,6 +87,9 @@ class ExerciseController extends Controller
 
     public function result(Request $request, ExerciseAttempt $attempt)
     {
+        if (! feature_enabled('courses')) {
+            abort(404);
+        }
         $user = $request->user();
         abort_unless($attempt->user_id === $user->id || $user->isAdmin() || ($user->isTeacher() && $attempt->exercise->course?->teacher_id === $user->id), 403);
 

@@ -3,6 +3,7 @@
 use App\Http\Middleware\EnsureActive;
 use App\Http\Middleware\EnsureRole;
 use App\Http\Middleware\MaintenanceMode;
+use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\SetLocale;
 use App\Http\Middleware\SetTheme;
 use Illuminate\Foundation\Application;
@@ -17,7 +18,7 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        $middleware->web(append: [SetLocale::class, SetTheme::class, MaintenanceMode::class]);
+        $middleware->web(append: [SetLocale::class, SetTheme::class, MaintenanceMode::class, SecurityHeaders::class]);
         $middleware->alias([
             'role' => EnsureRole::class,
             'active' => EnsureActive::class,

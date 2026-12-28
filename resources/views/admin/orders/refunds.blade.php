@@ -19,7 +19,7 @@
                     <td><span class="badge">{{ $refund->status }}</span></td>
                     <td>
                         <form method="POST" action="{{ route('admin.refunds.update', $refund) }}" class="btn-row">@csrf
-                            <select name="status" aria-label="{{ __('Status') }}">@foreach(['requested', 'approved', 'rejected', 'processed'] as $st)<option value="{{ $st }}" @selected($refund->status === $st)>{{ $st }}</option>@endforeach</select>
+                            <select name="status" aria-label="{{ __('Status') }}">@foreach(\App\Models\Refund::STATUSES as $st)<option value="{{ $st }}" @selected($refund->status === $st)>{{ $st }}</option>@endforeach</select>
                             <button class="btn btn-sm" type="submit">{{ __('Save') }}</button>
                         </form>
                     </td>

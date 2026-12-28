@@ -28,7 +28,8 @@ php artisan key:generate
 
 ```bash
 php artisan migrate --force
-php artisan db:seed --force   # optional: demo data only. Skip on a real site.
+php artisan db:seed --force   # production only writes default settings; no demo users
+php artisan admin:create 09xxxxxxxxx --name="Administrator"   # first admin, OTP login
 php artisan storage:link
 php artisan config:cache
 php artisan route:cache
@@ -73,13 +74,15 @@ Add one cron entry to run the scheduler every minute:
 * * * * * cd /home/USER/yazd-zaban && php artisan schedule:run >> /dev/null 2>&1
 ```
 
-If you use `QUEUE_CONNECTION=database`, also run a worker every minute. Without a worker, notifications are queued and not sent:
+The scheduler runs `orders:expire` every minute and `otp:prune` daily. Notifications are sent synchronously (`NotificationService` logs delivery failures), so a queue worker is not required. If you enable queued mail later, add a worker every minute:
 
 ```
 * * * * * cd /home/USER/yazd-zaban && php artisan queue:work --stop-when-empty --max-time=50 >> /dev/null 2>&1
 ```
 
-If your host blocks cron, set `QUEUE_CONNECTION=sync` so jobs run in the request.
+## 4.1 Currency
+
+All database amounts are in Toman. `ZarinpalGateway` converts to Rial (x10) for Zarinpal v4 on both request and verify. Do not change `config/yazd.php` payment currency without updating the gateway.
 
 ## 5. Backups
 

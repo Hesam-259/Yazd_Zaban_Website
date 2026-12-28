@@ -7,6 +7,7 @@ use App\Models\Course;
 use App\Models\Lesson;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Tests\TestCase;
 
 class LearningTest extends TestCase
@@ -17,6 +18,12 @@ class LearningTest extends TestCase
     {
         parent::setUp();
         $this->seed();
+    }
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+        parent::tearDown();
     }
 
     public function test_student_can_enroll_in_free_course(): void
@@ -61,8 +68,14 @@ class LearningTest extends TestCase
 
         $needed = (int) ceil($lesson->duration_minutes * 60 * $course->completion_min_watch_percent / 100);
 
-        $this->actingAs($student)->postJson(route('learn.progress', [$course->slug, $lesson->id]), ['watched_seconds' => $needed - 10])
+        // First report cannot jump: the server allows only the small grace window.
+        $start = now()->startOfSecond();
+        Carbon::setTestNow($start);
+        $this->actingAs($student)->postJson(route('learn.progress', [$course->slug, $lesson->id]), ['watched_seconds' => $needed])
             ->assertJson(['completed' => false]);
+
+        // After enough real elapsed time the threshold is reached legitimately.
+        Carbon::setTestNow($start->copy()->addSeconds($needed + 5));
         $this->actingAs($student)->postJson(route('learn.progress', [$course->slug, $lesson->id]), ['watched_seconds' => $needed])
             ->assertJson(['completed' => true]);
     }
@@ -73,11 +86,26 @@ class LearningTest extends TestCase
         $course = Course::where('slug', 'b1-foundation')->firstOrFail();
         $this->actingAs($student)->post(route('courses.enroll', $course->slug));
 
+        $now = now()->startOfSecond();
+        Carbon::setTestNow($now);
         foreach ($course->lessons()->get() as $lesson) {
-            $this->actingAs($student)->postJson(route('learn.progress', [$course->slug, $lesson->id]), [
-                'watched_seconds' => $lesson->duration_minutes * 60,
-                'complete' => true,
-            ])->assertOk();
+            $duration = $lesson->duration_minutes * 60;
+            if (in_array($lesson->type, ['video', 'audio'], true) && $duration > 0) {
+                $needed = (int) ceil($duration * $course->completion_min_watch_percent / 100);
+                // First report starts the timer; it cannot add more than the grace window.
+                $this->actingAs($student)->postJson(route('learn.progress', [$course->slug, $lesson->id]), [
+                    'watched_seconds' => 0,
+                ])->assertOk();
+                $now = $now->copy()->addSeconds($needed + 5);
+                Carbon::setTestNow($now);
+                $this->actingAs($student)->postJson(route('learn.progress', [$course->slug, $lesson->id]), [
+                    'watched_seconds' => $needed,
+                ])->assertOk();
+            } else {
+                $this->actingAs($student)->postJson(route('learn.progress', [$course->slug, $lesson->id]), [
+                    'complete' => true,
+                ])->assertOk();
+            }
         }
 
         $this->assertNotNull($student->enrollments()->where('course_id', $course->id)->first()->completed_at);

@@ -137,6 +137,8 @@ Route::middleware(['auth', 'active'])->group(function () {
     // Profile, notifications, messages
     Route::get('/profile', [Student\ProfileController::class, 'edit'])->name('profile.edit');
     Route::put('/profile', [Student\ProfileController::class, 'update'])->name('profile.update');
+    Route::post('/profile/phone/request', [Student\ProfileController::class, 'requestPhoneChange'])->middleware('throttle:5,1')->name('profile.phone.request');
+    Route::post('/profile/phone/verify', [Student\ProfileController::class, 'verifyPhoneChange'])->middleware('throttle:10,1')->name('profile.phone.verify');
     Route::get('/notifications', [Student\NotificationController::class, 'index'])->name('notifications.index');
     Route::post('/notifications/read-all', [Student\NotificationController::class, 'readAll'])->name('notifications.read-all');
     Route::get('/notifications/{id}', [Student\NotificationController::class, 'read'])->name('notifications.read');
@@ -144,7 +146,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     Route::get('/messages', [Student\MessageController::class, 'index'])->name('messages.index');
     Route::post('/messages/start', [Student\MessageController::class, 'start'])->name('messages.start');
     Route::get('/messages/{conversation}', [Student\MessageController::class, 'show'])->name('messages.show');
-    Route::post('/messages/{conversation}', [Student\MessageController::class, 'store'])->name('messages.store');
+    Route::post('/messages/{conversation}', [Student\MessageController::class, 'store'])->middleware('throttle:30,1')->name('messages.store');
 
     // Certificates
     Route::get('/my/certificates', [Student\ReviewListController::class, 'certificates'])->name('certificates.mine');
@@ -154,7 +156,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     Route::post('/community', [CommunityController::class, 'store'])->name('community.store')->middleware('throttle:20,1');
     Route::post('/community/{slug}/reply', [CommunityController::class, 'reply'])->name('community.reply')->middleware('throttle:30,1');
     Route::post('/community/{slug}/replies/{reply}/answer', [CommunityController::class, 'markAnswer'])->name('community.answer');
-    Route::post('/report', [CommunityController::class, 'report'])->name('report.store');
+    Route::post('/report', [CommunityController::class, 'report'])->middleware('throttle:10,1')->name('report.store');
     Route::post('/blog/{slug}/comments', [BlogInteractionController::class, 'comment'])->name('blog.comment')->middleware('throttle:10,1');
 });
 

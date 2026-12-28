@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class ClassBooking extends Model
 {
-    protected $fillable = ['class_slot_id', 'user_id', 'status', 'payment_status', 'notes', 'booked_at', 'cancelled_at'];
+    protected $fillable = ['class_slot_id', 'user_id', 'order_id', 'status', 'payment_status', 'notes', 'booked_at', 'cancelled_at'];
 
     protected function casts(): array
     {

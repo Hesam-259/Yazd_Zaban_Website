@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Student;
 use App\Http\Controllers\Controller;
 use App\Models\Exercise;
 use App\Models\Submission;
+use App\Services\EnrollmentService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 
@@ -17,16 +18,20 @@ class SubmissionController extends Controller
         ]);
     }
 
-    public function create(Request $request)
+    public function create(Request $request, EnrollmentService $enrollments)
     {
-        $exercise = $request->filled('exercise_id') ? Exercise::query()->where('is_published', true)->find($request->integer('exercise_id')) : null;
+        $exercise = null;
+        if ($request->filled('exercise_id')) {
+            $exercise = Exercise::query()->where('is_published', true)->find($request->integer('exercise_id'));
+            abort_unless($exercise && $enrollments->canAccessExercise($request->user(), $exercise), 404);
+        }
         $type = $request->input('type', $exercise && in_array($exercise->type, ['speaking', 'pronunciation'], true) ? 'speaking' : 'writing');
         abort_unless(in_array($type, ['writing', 'speaking'], true), 404);
 
         return view('student.submissions.create', ['exercise' => $exercise, 'type' => $type]);
     }
 
-    public function store(Request $request)
+    public function store(Request $request, EnrollmentService $enrollments)
     {
         $data = $request->validate([
             'type' => ['required', 'in:writing,speaking'],
@@ -38,6 +43,9 @@ class SubmissionController extends Controller
         $exercise = null;
         if (! empty($data['exercise_id'])) {
             $exercise = Exercise::query()->where('is_published', true)->find($data['exercise_id']);
+            if (! $exercise || ! $enrollments->canAccessExercise($request->user(), $exercise)) {
+                return back()->withInput()->withErrors(['exercise_id' => __('You do not have access to this exercise.')]);
+            }
         }
         $audioPath = null;
         if ($request->hasFile('audio')) {
@@ -82,8 +90,13 @@ class SubmissionController extends Controller
         $allowed = $submission->user_id === $user->id || $user->isAdmin()
             || ($user->isTeacher() && $submission->course && $submission->course->teacher_id === $user->id);
         abort_unless($allowed, 403);
-        abort_unless($submission->audio_path && Storage::disk('local')->exists($submission->audio_path), 404);
+        abort_unless($submission->audio_path && ! str_contains($submission->audio_path, '..'), 404);
+        abort_unless(Storage::disk('local')->exists($submission->audio_path), 404);
 
-        return Storage::disk('local')->response($submission->audio_path);
+        return Storage::disk('local')->response($submission->audio_path, null, [
+            'Content-Disposition' => 'inline',
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 }

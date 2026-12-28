@@ -34,6 +34,15 @@ class DatabaseSeeder extends Seeder
     public function run(): void
     {
         $this->seedSettings();
+
+        // Production only receives default settings. Demo accounts and sample content are
+        // never created in production; use `php artisan admin:create` to bootstrap an admin.
+        if (app()->isProduction()) {
+            $this->command?->warn('Production environment: demo users and sample content were skipped.');
+
+            return;
+        }
+
         $users = $this->seedUsers();
         $admin = $users['admin'];
         $teacher = $users['teacher'];

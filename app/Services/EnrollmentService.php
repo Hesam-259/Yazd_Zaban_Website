@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Certificate;
 use App\Models\Course;
 use App\Models\Enrollment;
 use App\Models\Exercise;
@@ -23,15 +24,27 @@ class EnrollmentService
         );
 
         if ($enrollment->status !== 'active') {
-            $enrollment->update(['status' => 'active']);
+            $enrollment->update(['status' => 'active', 'enrolled_at' => now()]);
         }
 
         return $enrollment;
     }
 
+    /** Revoke access (e.g. after a full refund). Existing progress and certificates are revoked too. */
+    public function revoke(User $user, Course $course): void
+    {
+        Enrollment::query()->where('user_id', $user->id)->where('course_id', $course->id)
+            ->update(['status' => 'revoked']);
+        Certificate::query()->where('user_id', $user->id)->where('course_id', $course->id)
+            ->whereNull('revoked_at')->update(['revoked_at' => now()]);
+    }
+
     public function hasAccess(?User $user, Course $course): bool
     {
         if (! $user) {
+            return false;
+        }
+        if (! $user->is_active) {
             return false;
         }
         if ($user->isAdmin()) {
@@ -46,6 +59,38 @@ class EnrollmentService
             ->where('course_id', $course->id)
             ->where('status', 'active')
             ->exists();
+    }
+
+    /**
+     * Exercise access rules:
+     * - admin / teacher of the course: allowed
+     * - exercise without a course (standalone): any authenticated active user
+     * - exercise in a course: requires course access (enrollment or teacher/admin)
+     * - exercises in unpublished courses are hidden from non-admins
+     */
+    public function canAccessExercise(?User $user, Exercise $exercise): bool
+    {
+        if (! $user || ! $user->is_active) {
+            return false;
+        }
+        if ($user->isAdmin()) {
+            return true;
+        }
+        if (! $exercise->is_published) {
+            return false;
+        }
+        if (! $exercise->course_id) {
+            return true;
+        }
+        $course = $exercise->course;
+        if (! $course || ! $course->isPublished()) {
+            return false;
+        }
+        if ($user->isTeacher() && $course->teacher_id === $user->id) {
+            return true;
+        }
+
+        return $this->hasAccess($user, $course);
     }
 
     public function enrollmentFor(User $user, Course $course): ?Enrollment
@@ -94,38 +139,81 @@ class EnrollmentService
     }
 
     /**
-     * Record lesson progress. Completion uses server-side rules:
+     * Record lesson progress. The client cannot jump progress forward:
+     * the server caps any increase to the elapsed wall-clock time since the previous
+     * report (plus a small grace value). Completion still uses server rules:
      * - video/audio: watched time >= course min_watch_percent of lesson duration
      * - text/pdf: explicit complete action
-     * Opening a lesson never completes it.
      */
     public function recordProgress(User $user, Course $course, Lesson $lesson, int $watchedSeconds, int $lastPosition, bool $explicitComplete): LessonProgress
     {
-        $progress = LessonProgress::query()->firstOrNew(['user_id' => $user->id, 'lesson_id' => $lesson->id]);
-        $progress->course_id = $course->id;
-        $watchedSeconds = max(0, $watchedSeconds);
-        $progress->watched_seconds = max((int) $progress->watched_seconds, $watchedSeconds);
-        $progress->last_position_seconds = $lastPosition > 0 ? $lastPosition : (int) $progress->last_position_seconds;
+        $durationSeconds = (int) $lesson->duration_minutes * 60;
+        $isMedia = in_array($lesson->type, ['video', 'audio'], true) && $durationSeconds > 0;
+        $grace = max(0, (int) config('yazd.progress.grace_seconds', 5));
 
-        if (! $progress->completed_at) {
-            $durationSeconds = (int) $lesson->duration_minutes * 60;
-            $thresholdPercent = max(1, min(100, (int) $course->completion_min_watch_percent));
-            $isMedia = in_array($lesson->type, ['video', 'audio'], true) && $durationSeconds > 0;
-
-            if ($isMedia) {
-                $needed = (int) ceil($durationSeconds * $thresholdPercent / 100);
-                if ($progress->watched_seconds >= $needed) {
-                    $progress->completed_at = now();
-                }
-            } elseif ($explicitComplete) {
-                $progress->completed_at = now();
+        return DB::transaction(function () use ($user, $course, $lesson, $watchedSeconds, $lastPosition, $explicitComplete, $durationSeconds, $isMedia, $grace) {
+            $progress = LessonProgress::query()
+                ->where('user_id', $user->id)
+                ->where('lesson_id', $lesson->id)
+                ->lockForUpdate()
+                ->first();
+            if (! $progress) {
+                $progress = new LessonProgress([
+                    'user_id' => $user->id,
+                    'lesson_id' => $lesson->id,
+                    'watched_seconds' => 0,
+                    'last_position_seconds' => 0,
+                ]);
             }
-        }
+            $progress->course_id = $course->id;
 
-        $progress->save();
-        $this->refreshCompletion($user, $course);
+            $previous = (int) $progress->watched_seconds;
+            $now = now();
+            if ($progress->exists && $progress->last_activity_at) {
+                $elapsed = max(0, (int) $progress->last_activity_at->diffInSeconds($now, true));
+                $allowedIncrease = $elapsed + $grace;
+            } else {
+                // First report: only the small grace window is allowed.
+                $allowedIncrease = $grace;
+            }
 
-        return $progress;
+            $requested = max(0, $watchedSeconds);
+            if ($requested < 0) {
+                $requested = 0;
+            }
+            if ($isMedia) {
+                $requested = min($requested, $durationSeconds);
+            }
+            $increase = min(max(0, $requested - $previous), $allowedIncrease);
+            $newWatched = min($previous + $increase, $isMedia ? $durationSeconds : max($previous, $requested));
+            $progress->watched_seconds = max($previous, $newWatched);
+            $progress->last_activity_at = $now;
+
+            $position = $lastPosition > 0 ? $lastPosition : (int) $progress->last_position_seconds;
+            if ($durationSeconds > 0) {
+                $position = min($position, $durationSeconds);
+            }
+            $progress->last_position_seconds = max(0, $position);
+
+            if (! $progress->completed_at) {
+                $thresholdPercent = max(1, min(100, (int) $course->completion_min_watch_percent));
+                if ($isMedia) {
+                    $needed = (int) ceil($durationSeconds * $thresholdPercent / 100);
+                    if ($progress->watched_seconds >= $needed) {
+                        $progress->completed_at = $now;
+                    }
+                } elseif ($explicitComplete) {
+                    $progress->completed_at = $now;
+                }
+            }
+
+            $progress->save();
+            if ($progress->completed_at) {
+                $this->refreshCompletion($user, $course);
+            }
+
+            return $progress;
+        });
     }
 
     public function refreshCompletion(User $user, Course $course): ?Enrollment

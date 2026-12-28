@@ -58,12 +58,32 @@ Login codes and emails are written to the log file in local mode. No real SMS or
 - Language: `/locale/fa` and `/locale/en` switch the language.
 - Brand colors and other public settings are changed in the admin panel under Settings.
 
+## First administrator in production
+
+The seeder never creates demo users in production. To create the first administrator, run:
+
+```bash
+php artisan admin:create 09xxxxxxxxx --name="Administrator"
+```
+
+The account logs in with OTP (no default password). Use `--force` only to promote an existing account.
+
 ## Security
 
 - Authorization is enforced on the server in controllers, middleware and route groups.
+- Paid resources need an active enrollment in the linked course (admins and the course teacher can also access). Paid resources without a course are admin-only. Paid course exercises need enrollment; exercises in unpublished courses are hidden.
+- Private files (resources, lesson attachments, submissions, media) use the private `local` disk and are served only through authorized controllers.
+- Lesson progress is computed on the server. A report can add only the elapsed wall-clock time plus a small grace window; seeking adds nothing.
+- All prices are stored in Toman. Zarinpal receives Rial (Toman x 10), converted only inside `ZarinpalGateway` on request and verify.
+- Every payment attempt is its own `Payment` row with its own authority. Callbacks look up the attempt, not the order. Duplicate callbacks are idempotent.
+- Coupons are reserved for pending orders and counted only after successful payment. Reservations expire with the order.
+- Refunds are requested, approved, rejected, processed or failed. Partial refunds keep access; full processed refunds revoke enrollment and certificates.
+- Phone number changes need an OTP sent to the new number.
+- The last active administrator cannot be deleted, deactivated or demoted. Users with orders cannot be deleted.
 - OTP codes are stored hashed. They have a time limit, a maximum number of attempts, resend cooldown and per-phone/IP rate limits.
 - All forms use CSRF tokens. Uploads are checked by extension and detected MIME type.
-- Payment callbacks are idempotent and bound to the order authority.
+- The service worker caches only static assets and an allowlist of public pages. It never caches private paths, downloads or responses with `Content-Disposition`.
+- Security headers (nosniff, frame options, referrer policy, permissions policy, HSTS, CSP in production) are added by middleware.
 - Audit logs record admin actions without secrets.
 
 ## Testing
@@ -73,7 +93,13 @@ php artisan test
 ./vendor/bin/pint --test
 ```
 
-The test suite uses an in-memory SQLite database and the `array` SMS driver. It covers public pages, OTP auth, access control, learning and progress, exercises and vocabulary, bookings, payments, community and newsletter, admin CRUD, settings, media uploads, profile and messaging.
+The test suite uses an in-memory SQLite database and the `array` SMS driver. It covers public pages, OTP auth, access control, learning and progress, exercises and vocabulary, bookings and waitlists, payments and payment attempts, Zarinpal currency conversion, coupons and reservations, refunds, paid resources and exercises, phone change OTP, last-admin lockout, scheduling conflicts, timezone conversion, community moderation and reports, admin CRUD, settings, media uploads, profile and messaging.
+
+## Scheduler
+
+Add this cron entry on shared hosting: `* * * * * php /path/to/artisan schedule:run >> /dev/null 2>&1`.
+
+It runs `orders:expire` every minute (expires unpaid orders, releases seat and coupon holds, promotes waitlists) and `otp:prune` daily. Notifications are sent synchronously, so a queue worker is not required.
 
 ## Limitations
 

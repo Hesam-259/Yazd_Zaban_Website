@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Models\DiscussionSession;
 use App\Models\User;
+use App\Services\SchedulingService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -73,15 +74,15 @@ class DiscussionSessionController extends CrudController
             ['name' => 'topic', 'label' => __('Topic'), 'type' => 'text'],
             ['name' => 'topic_category', 'label' => 'Topic category', 'type' => 'text', 'hint' => 'e.g. daily-life, work, travel, technology, exams'],
             ['name' => 'level', 'label' => __('Level'), 'type' => 'select', 'options' => array_combine(config('yazd.public_levels'), config('yazd.public_levels'))],
-            ['name' => 'starts_at', 'label' => 'Starts at (UTC)', 'type' => 'datetime-local', 'required' => true],
-            ['name' => 'ends_at', 'label' => 'Ends at (UTC)', 'type' => 'datetime-local', 'required' => true],
+            ['name' => 'starts_at', 'label' => 'Starts at (site time)', 'type' => 'datetime-local', 'required' => true],
+            ['name' => 'ends_at', 'label' => 'Ends at (site time)', 'type' => 'datetime-local', 'required' => true],
             ['name' => 'format', 'label' => __('Format'), 'type' => 'select', 'options' => ['online' => __('Online'), 'in_person' => __('In person')]],
             ['name' => 'meeting_url', 'label' => 'Meeting URL', 'type' => 'url', 'hint' => 'External meeting link, shown to registered students only'],
             ['name' => 'location', 'label' => 'Location', 'type' => 'text'],
             ['name' => 'capacity', 'label' => __('Capacity'), 'type' => 'number', 'required' => true],
             ['name' => 'price', 'label' => __('Price').' (Toman)', 'type' => 'number'],
             ['name' => 'sale_price', 'label' => 'Sale price (Toman)', 'type' => 'number'],
-            ['name' => 'registration_deadline', 'label' => 'Registration deadline (UTC)', 'type' => 'datetime-local'],
+            ['name' => 'registration_deadline', 'label' => 'Registration deadline (site time)', 'type' => 'datetime-local'],
             ['name' => 'cancellation_hours', 'label' => 'Cancellation hours', 'type' => 'number'],
             ['name' => 'status', 'label' => __('Status'), 'type' => 'select', 'options' => ['scheduled' => __('Scheduled'), 'open' => __('Open'), 'cancelled' => __('Cancelled'), 'completed' => 'Completed']],
             ['name' => 'is_published', 'label' => __('Published'), 'type' => 'checkbox'],
@@ -121,6 +122,13 @@ class DiscussionSessionController extends CrudController
         $data['price'] = $data['price'] ?? 0;
         $data['capacity'] = $data['capacity'] ?? 8;
         $data['created_by'] = $data['created_by'] ?? auth()->id();
+        if (! empty($data['teacher_id']) && ! empty($data['starts_at']) && ! empty($data['ends_at'])) {
+            app(SchedulingService::class)->assertNoConflict([
+                'teacher_id' => (int) $data['teacher_id'],
+                'starts_at' => $data['starts_at'],
+                'ends_at' => $data['ends_at'],
+            ], 'discussion', $record?->id, false);
+        }
 
         return $data;
     }

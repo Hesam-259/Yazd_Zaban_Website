@@ -20,7 +20,7 @@ class MediaService
     ];
 
     /** @param string[] $groups */
-    public function store(UploadedFile $file, User $user, array $groups = ['image'], string $disk = 'public', ?string $alt = null): MediaAsset
+    public function store(UploadedFile $file, User $user, array $groups = ['image'], string $disk = 'local', ?string $alt = null): MediaAsset
     {
         $extension = strtolower($file->getClientOriginalExtension());
         $allowed = [];

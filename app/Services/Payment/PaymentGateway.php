@@ -17,6 +17,7 @@ interface PaymentGateway
      * Verify a payment with the gateway server-to-server. Never trust the redirect alone.
      *
      * @param  array<string, mixed>  $callback
+     * @param  string|null  $expectedAuthority  the authority of the payment attempt being verified
      */
-    public function verify(Order $order, array $callback): PaymentResult;
+    public function verify(Order $order, array $callback, ?string $expectedAuthority = null): PaymentResult;
 }

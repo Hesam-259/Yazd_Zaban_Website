@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Services\AuditService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 /**
@@ -55,6 +56,9 @@ abstract class CrudController extends Controller
     }
 
     protected function beforeDelete(Model $record): void {}
+
+    /** Hook to validate or guard an update before it is written. Throw RuntimeException to reject. */
+    protected function beforeUpdate(Model $record, array $data): void {}
 
     protected function afterSave(Model $record, bool $created): void {}
 
@@ -106,9 +110,17 @@ abstract class CrudController extends Controller
     public function store(Request $request)
     {
         $data = $this->normalize($request->validate($this->rules(null)), null, $request);
-        $record = $this->model()::create($data);
+        try {
+            $record = DB::transaction(function () use ($data) {
+                $record = $this->model()::create($data);
+                $this->afterSave($record, true);
+
+                return $record;
+            });
+        } catch (\RuntimeException $e) {
+            return back()->withInput()->withErrors(['record' => $e->getMessage()]);
+        }
         AuditService::log($this->routePrefix().'.create', $record);
-        $this->afterSave($record, true);
 
         return redirect()->route($this->routePrefix().'.index')->with('status', __('Saved.'));
     }
@@ -127,11 +139,20 @@ abstract class CrudController extends Controller
 
     public function update(Request $request, string $id)
     {
-        $record = $this->model()::query()->findOrFail($id);
-        $data = $this->normalize($request->validate($this->rules($record)), $record, $request);
-        $record->update($data);
+        $data = $this->normalize($request->validate($this->rules($this->model()::query()->find($id) ?? new ($this->model())())), $this->model()::query()->find($id), $request);
+        try {
+            $record = DB::transaction(function () use ($id, $data) {
+                $record = $this->model()::query()->lockForUpdate()->findOrFail($id);
+                $this->beforeUpdate($record, $data);
+                $record->update($data);
+                $this->afterSave($record, false);
+
+                return $record;
+            });
+        } catch (\RuntimeException $e) {
+            return back()->withInput()->withErrors(['record' => $e->getMessage()]);
+        }
         AuditService::log($this->routePrefix().'.update', $record);
-        $this->afterSave($record, false);
 
         return redirect()->route($this->routePrefix().'.index')->with('status', __('Saved.'));
     }
@@ -160,8 +181,10 @@ abstract class CrudController extends Controller
                 $data[$name] = $request->boolean($name);
             } elseif (array_key_exists('to_model', $field)) {
                 $data[$name] = ($field['to_model'])($data[$name] ?? null);
-            } elseif ($type === 'datetime-local' && ($data[$name] ?? null) === '') {
-                $data[$name] = null;
+            } elseif ($type === 'datetime-local') {
+                // Form input is in the site timezone; store UTC. utc_to_local_input reverses it for display.
+                $value = $data[$name] ?? null;
+                $data[$name] = ($value === null || $value === '') ? null : local_to_utc($value);
             } elseif ($type === 'password' && empty($data[$name])) {
                 unset($data[$name]);
             } elseif ($type === 'file') {

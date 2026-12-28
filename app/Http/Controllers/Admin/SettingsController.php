@@ -14,8 +14,10 @@ class SettingsController extends Controller
         'feature_courses', 'feature_resources', 'feature_blog', 'feature_discussion', 'feature_classes',
         'feature_placement', 'feature_community', 'feature_vocabulary', 'feature_messaging',
         'feature_certificates', 'feature_newsletter', 'feature_referrals', 'booking_waitlist_enabled',
-        'registration_open', 'maintenance_mode',
+        'registration_open', 'maintenance_mode', 'community_require_approval',
     ];
+
+    public const NUMERIC_KEYS = ['booking_cancellation_hours', 'order_payment_ttl_minutes', 'waitlist_payment_deadline_minutes'];
 
     public const COLOR_KEYS = ['brand_primary', 'brand_accent', 'brand_surface', 'brand_ink'];
 
@@ -35,7 +37,7 @@ class SettingsController extends Controller
                 'social' => ['social_instagram', 'social_telegram', 'social_youtube', 'social_linkedin'],
                 'brand' => ['brand_primary', 'brand_accent', 'brand_surface', 'brand_ink'],
                 'features' => self::BOOLEAN_KEYS,
-                'policies' => ['booking_cancellation_hours', 'certificate_disclaimer', 'payment_note', 'referral_reward_note'],
+                'policies' => ['booking_cancellation_hours', 'order_payment_ttl_minutes', 'waitlist_payment_deadline_minutes', 'certificate_disclaimer', 'payment_note', 'referral_reward_note'],
                 'placement' => ['placement_boundaries'],
             ],
             'integrations' => [
@@ -62,6 +64,8 @@ class SettingsController extends Controller
                 $rules[$key] = ['required', 'in:fa,en'];
             } elseif ($key === 'timezone') {
                 $rules[$key] = ['required', 'timezone:all'];
+            } elseif (in_array($key, self::NUMERIC_KEYS, true)) {
+                $rules[$key] = ['required', 'integer', 'min:1', 'max:10080'];
             } else {
                 $rules[$key] = ['nullable', 'string', 'max:2000'];
             }
@@ -84,8 +88,8 @@ class SettingsController extends Controller
             Setting::put('placement_boundaries', json_encode($decoded), 'placement');
         }
         AuditService::log('admin.settings.update');
-        // Localized timezone is used in date helpers.
-        config(['app.timezone' => Setting::get('timezone', config('app.timezone'))]);
+        // Timestamps are stored in UTC. The site timezone setting is used by local_to_utc()/utc_to_local_input()
+        // and locale_date(); do not mutate app.timezone at runtime (it does not persist between requests).
 
         return back()->with('status', __('Saved.'));
     }

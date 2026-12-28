@@ -6,11 +6,11 @@ use Illuminate\Database\Eloquent\Model;
 
 class LessonProgress extends Model
 {
-    protected $fillable = ['user_id', 'lesson_id', 'course_id', 'watched_seconds', 'last_position_seconds', 'completed_at'];
+    protected $fillable = ['user_id', 'lesson_id', 'course_id', 'watched_seconds', 'last_position_seconds', 'completed_at', 'last_activity_at'];
 
     protected function casts(): array
     {
-        return ['completed_at' => 'datetime'];
+        return ['completed_at' => 'datetime', 'last_activity_at' => 'datetime'];
     }
 
     public function lesson()

@@ -33,17 +33,15 @@ class BookingService
                 throw new BookingException(__('booking.already_booked'));
             }
 
-            $taken = $locked->registrations()->whereIn('status', ['confirmed', 'pending_payment'])->count();
-            if ($taken >= $locked->capacity) {
+            if ($locked->seatsLeft() <= 0) {
                 if (! filter_var(site_setting('booking_waitlist_enabled', '1'), FILTER_VALIDATE_BOOL)) {
                     throw new BookingException(__('booking.full'));
                 }
-                $waitlisted = DiscussionRegistration::query()->updateOrCreate(
+
+                return DiscussionRegistration::query()->updateOrCreate(
                     ['discussion_session_id' => $locked->id, 'user_id' => $user->id],
                     ['status' => 'waitlisted', 'payment_status' => 'not_required', 'booked_at' => now(), 'cancelled_at' => null],
                 );
-
-                return $waitlisted;
             }
 
             $isPaid = ! $locked->isFree();
@@ -61,44 +59,168 @@ class BookingService
         });
     }
 
-    /** Cancel a booking according to the session cancellation policy. */
+    /** Cancel a booking according to the session cancellation policy. Paid bookings create a refund request. */
     public function cancelDiscussion(DiscussionRegistration $registration): DiscussionRegistration
     {
-        return DB::transaction(function () use ($registration) {
+        $result = DB::transaction(function () use ($registration) {
             $session = DiscussionSession::query()->lockForUpdate()->findOrFail($registration->discussion_session_id);
+            $registration = DiscussionRegistration::query()->lockForUpdate()->findOrFail($registration->id);
             $hours = (int) (site_setting('booking_cancellation_hours', $session->cancellation_hours) ?: $session->cancellation_hours);
             if (now()->gt($session->starts_at->copy()->subHours($hours))) {
                 throw new BookingException(__('booking.cancel_too_late', ['hours' => $hours]));
             }
             if ($registration->status === 'cancelled') {
-                return $registration;
+                return [$registration, false];
             }
 
             $registration->update(['status' => 'cancelled', 'cancelled_at' => now()]);
 
             if ($registration->payment_status === 'paid') {
-                // Refunds need administrator approval before processing.
-                Refund::firstOrCreate(
-                    ['order_id' => Order::query()->where('user_id', $registration->user_id)->where('orderable_type', DiscussionSession::class)->where('orderable_id', $session->id)->where('status', 'paid')->latest('id')->value('id'), 'amount' => $session->finalPrice()],
-                    ['requested_by' => $registration->user_id, 'reason' => 'Cancelled discussion booking', 'status' => 'requested'],
-                );
+                $order = $this->paidOrderFor($registration->order_id, $registration->user_id, DiscussionSession::class, $session->id);
+                if ($order) {
+                    $remaining = $order->refundableAmount();
+                    if ($remaining > 0) {
+                        Refund::firstOrCreate(
+                            ['order_id' => $order->id, 'amount' => min($remaining, $session->finalPrice()), 'status' => 'requested'],
+                            ['requested_by' => $registration->user_id, 'reason' => 'Cancelled discussion booking'],
+                        );
+                    }
+                }
             }
 
+            // A released seat should be offered to the first person on the waitlist.
             $this->promoteWaitlist($session);
 
-            return $registration->refresh();
+            return [$registration->refresh(), true];
+        });
+
+        [$registration, $changed] = $result;
+        if ($changed) {
+            AuditService::log('booking.discussion.cancel', $registration, ['user_id' => $registration->user_id]);
+            app(NotificationService::class)->send(
+                $registration->user,
+                __('Booking cancelled'),
+                __('Your free discussion booking was cancelled.'),
+                route('bookings.index'),
+            );
+        }
+
+        return $registration;
+    }
+
+    /**
+     * Promote the next waitlisted user when a seat becomes free.
+     * For paid sessions a real Order with an expiry is created and the user gets a payment link.
+     */
+    public function promoteWaitlist(DiscussionSession $session): void
+    {
+        if ($session->isFree()) {
+            $this->promoteWaitlistForOrderless($session);
+
+            return;
+        }
+
+        DB::transaction(function () use ($session) {
+            $locked = DiscussionSession::query()->lockForUpdate()->findOrFail($session->id);
+            if ($locked->seatsLeft() <= 0) {
+                return;
+            }
+            $next = DiscussionRegistration::query()
+                ->where('discussion_session_id', $locked->id)
+                ->where('status', 'waitlisted')
+                ->oldest('booked_at')
+                ->lockForUpdate()
+                ->first();
+            if (! $next) {
+                return;
+            }
+
+            $ttl = max(5, (int) site_setting('waitlist_payment_deadline_minutes', config('yazd.public_defaults.waitlist_payment_deadline_minutes', 60)));
+            $order = Order::create([
+                'user_id' => $next->user_id,
+                'orderable_type' => DiscussionSession::class,
+                'orderable_id' => $locked->id,
+                'description' => 'Free Discussion: '.$locked->title,
+                'amount' => $locked->finalPrice(),
+                'discount_amount' => 0,
+                'total_amount' => $locked->finalPrice(),
+                'status' => 'pending',
+                'expires_at' => now()->addMinutes($ttl),
+            ]);
+            $next->update(['status' => 'pending_payment', 'payment_status' => 'pending', 'order_id' => $order->id]);
+
+            DB::afterCommit(function () use ($next, $order, $locked, $ttl) {
+                app(NotificationService::class)->send(
+                    $next->user,
+                    __('A seat is available'),
+                    __('A seat in :session is now available. Pay within :minutes minutes to keep it.', ['session' => $locked->title, 'minutes' => $ttl]),
+                    route('orders.show', $order),
+                );
+                AuditService::log('booking.waitlist.promote', $next, ['order_id' => $order->id]);
+            });
         });
     }
 
-    public function promoteWaitlist(DiscussionSession $session): void
+    private function promoteWaitlistForOrderless(DiscussionSession $session): void
     {
-        $taken = $session->registrations()->whereIn('status', ['confirmed', 'pending_payment'])->count();
-        if ($taken >= $session->capacity) {
-            return;
+        DB::transaction(function () use ($session) {
+            $locked = DiscussionSession::query()->lockForUpdate()->findOrFail($session->id);
+            if ($locked->seatsLeft() <= 0) {
+                return;
+            }
+            $next = DiscussionRegistration::query()
+                ->where('discussion_session_id', $locked->id)
+                ->where('status', 'waitlisted')
+                ->oldest('booked_at')
+                ->lockForUpdate()
+                ->first();
+            if (! $next) {
+                return;
+            }
+            $next->update(['status' => 'confirmed', 'payment_status' => 'not_required']);
+            DB::afterCommit(function () use ($next, $locked) {
+                app(NotificationService::class)->send(
+                    $next->user,
+                    __('A seat is available'),
+                    __('Your waitlist request for :session is confirmed.', ['session' => $locked->title]),
+                    route('bookings.index'),
+                );
+                AuditService::log('booking.waitlist.promote', $next);
+            });
+        });
+    }
+
+    /** Release the seat hold of a failed, expired or cancelled order and offer the seat to the waitlist. */
+    public function releaseOrderHold(Order $order): void
+    {
+        if ($order->orderable instanceof DiscussionSession) {
+            DiscussionRegistration::query()
+                ->where('discussion_session_id', $order->orderable_id)
+                ->where('user_id', $order->user_id)
+                ->whereIn('status', ['pending_payment'])
+                ->where(function ($q) use ($order) {
+                    $q->where('order_id', $order->id)->orWhereNull('order_id');
+                })
+                ->update(['status' => 'cancelled', 'cancelled_at' => now()]);
         }
-        $next = $session->registrations()->where('status', 'waitlisted')->oldest('booked_at')->first();
-        if ($next) {
-            $next->update(['status' => $session->isFree() ? 'confirmed' : 'pending_payment', 'payment_status' => $session->isFree() ? 'not_required' : 'pending']);
+        if ($order->orderable instanceof ClassSlot) {
+            ClassBooking::query()
+                ->where('class_slot_id', $order->orderable_id)
+                ->where('user_id', $order->user_id)
+                ->where('status', 'pending_payment')
+                ->where(function ($q) use ($order) {
+                    $q->where('order_id', $order->id)->orWhereNull('order_id');
+                })
+                ->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+        }
+    }
+
+    /** Called after an order expires or fails so the freed seat can be offered to the waitlist. */
+    public function promoteWaitlistForOrder(Order $order): void
+    {
+        $item = $order->orderable;
+        if ($item instanceof DiscussionSession) {
+            $this->promoteWaitlist($item);
         }
     }
 
@@ -112,14 +234,14 @@ class BookingService
             }
 
             $existing = ClassBooking::query()->where('class_slot_id', $locked->id)->where('user_id', $user->id)->first();
-            if ($existing && in_array($existing->status, ['confirmed', 'pending_payment'], true)) {
+            if ($existing && in_array($existing->status, ClassSlot::OCCUPYING_STATUSES, true)) {
                 throw new BookingException(__('booking.already_booked'));
             }
 
-            // Prevent the learner from holding overlapping confirmed bookings.
+            // Prevent the learner from holding overlapping bookings.
             $overlap = ClassBooking::query()
                 ->where('user_id', $user->id)
-                ->whereIn('status', ['confirmed', 'pending_payment'])
+                ->whereIn('status', ClassSlot::OCCUPYING_STATUSES)
                 ->whereHas('slot', function ($q) use ($locked) {
                     $q->where('starts_at', '<', $locked->ends_at)->where('ends_at', '>', $locked->starts_at);
                 })
@@ -128,8 +250,7 @@ class BookingService
                 throw new BookingException(__('booking.overlap'));
             }
 
-            $taken = $locked->bookings()->whereIn('status', ['confirmed', 'pending_payment'])->count();
-            if ($taken >= $locked->capacity) {
+            if ($locked->seatsLeft() <= 0) {
                 throw new BookingException(__('booking.full'));
             }
 
@@ -147,18 +268,52 @@ class BookingService
         });
     }
 
+    /** Cancel a class booking. Paid bookings create a refund request for administrator processing. */
     public function cancelClass(ClassBooking $booking): ClassBooking
     {
-        $hours = (int) site_setting('booking_cancellation_hours', '24');
-        $slot = $booking->slot;
-        if (now()->gt($slot->starts_at->copy()->subHours($hours))) {
-            throw new BookingException(__('booking.cancel_too_late', ['hours' => $hours]));
-        }
-        if ($booking->status !== 'cancelled') {
+        $result = DB::transaction(function () use ($booking) {
+            $slot = ClassSlot::query()->lockForUpdate()->findOrFail($booking->class_slot_id);
+            $booking = ClassBooking::query()->lockForUpdate()->findOrFail($booking->id);
+            $hours = (int) site_setting('booking_cancellation_hours', '24');
+            if (now()->gt($slot->starts_at->copy()->subHours($hours))) {
+                throw new BookingException(__('booking.cancel_too_late', ['hours' => $hours]));
+            }
+            if ($booking->status === 'cancelled') {
+                return [$booking, false];
+            }
+
             $booking->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+
+            if ($booking->payment_status === 'paid') {
+                $order = $this->paidOrderFor($booking->order_id, $booking->user_id, ClassSlot::class, $slot->id);
+                if ($order) {
+                    $remaining = $order->refundableAmount();
+                    if ($remaining > 0) {
+                        Refund::firstOrCreate(
+                            ['order_id' => $order->id, 'amount' => min($remaining, (int) $slot->price), 'status' => 'requested'],
+                            ['requested_by' => $booking->user_id, 'reason' => 'Cancelled class booking'],
+                        );
+                    }
+                }
+            }
+
+            return [$booking->refresh(), true];
+        });
+
+        [$booking, $changed] = $result;
+        if ($changed) {
+            AuditService::log('booking.class.cancel', $booking, ['user_id' => $booking->user_id]);
+            app(NotificationService::class)->send(
+                $booking->user,
+                __('Booking cancelled'),
+                $booking->payment_status === 'paid'
+                    ? __('Your class booking was cancelled. A refund request was created for administrator review.')
+                    : __('Your class booking was cancelled.'),
+                route('bookings.index'),
+            );
         }
 
-        return $booking->refresh();
+        return $booking;
     }
 
     public function confirmAfterPayment(DiscussionRegistration|ClassBooking $booking): void
@@ -167,5 +322,24 @@ class BookingService
             'status' => 'confirmed',
             'payment_status' => 'paid',
         ]);
+        AuditService::log('booking.confirm', $booking, ['user_id' => $booking->user_id]);
+    }
+
+    private function paidOrderFor(?int $orderId, int $userId, string $type, int $itemId): ?Order
+    {
+        if ($orderId) {
+            $order = Order::query()->find($orderId);
+            if ($order && in_array($order->status, ['paid', 'partially_refunded'], true)) {
+                return $order;
+            }
+        }
+
+        return Order::query()
+            ->where('user_id', $userId)
+            ->where('orderable_type', $type)
+            ->where('orderable_id', $itemId)
+            ->whereIn('status', ['paid', 'partially_refunded'])
+            ->latest('id')
+            ->first();
     }
 }

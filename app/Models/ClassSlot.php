@@ -26,14 +26,22 @@ class ClassSlot extends Model
         return $this->hasMany(ClassBooking::class);
     }
 
+    /** Booking statuses that occupy a seat, shared by all capacity displays and checks. */
+    public const OCCUPYING_STATUSES = ['confirmed', 'pending_payment'];
+
+    public function occupiedCount(): int
+    {
+        return $this->bookings()->whereIn('status', self::OCCUPYING_STATUSES)->count();
+    }
+
     public function confirmedCount(): int
     {
-        return $this->bookings()->where('status', 'confirmed')->count();
+        return $this->occupiedCount();
     }
 
     public function seatsLeft(): int
     {
-        return max(0, $this->capacity - $this->confirmedCount());
+        return max(0, $this->capacity - $this->occupiedCount());
     }
 
     public function isFree(): bool

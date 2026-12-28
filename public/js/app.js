@@ -67,31 +67,34 @@
     setTimeout(function () { el.classList.add('hide'); }, 9000);
   });
 
-  /* Lesson media progress: report watched seconds and position periodically. */
+  /* Lesson media progress: report only time actually observed in playback.
+     Seeking adds nothing. The server caps any increase to elapsed wall-clock time. */
   document.querySelectorAll('[data-progress-url]').forEach(function (el) {
     var url = el.getAttribute('data-progress-url');
-    var duration = parseInt(el.getAttribute('data-lesson-seconds') || '0', 10);
-    var watched = 0;
-    var lastTick = Date.now();
-    var lastSent = 0;
+    // Server-recorded watched seconds, so refreshes do not reset the local counter.
+    var watched = parseInt(el.getAttribute('data-watched-seconds') || '0', 10) || 0;
+    var lastTick = 0;
     var media = el.tagName === 'VIDEO' || el.tagName === 'AUDIO' ? el : null;
 
-    function watchedTotal() {
-      if (media) {
-        if (!media.paused) {
-          var now = Date.now();
-          watched += Math.min(5, (now - lastTick) / 1000);
-          lastTick = now;
-        }
-        return Math.max(watched, Math.floor(media.currentTime || 0));
+    function tick() {
+      var now = Date.now();
+      if (lastTick && media && !media.paused && !media.ended && media.readyState >= 2) {
+        // Count only small observed intervals; a seek or stall never adds time.
+        var delta = (now - lastTick) / 1000;
+        if (delta > 0 && delta <= 5) watched += delta;
       }
-      watched += Math.min(10, (Date.now() - lastTick) / 1000);
-      lastTick = Date.now();
-      return watched;
+      lastTick = now;
+    }
+    function watchedTotal() {
+      tick();
+      var total = Math.round(watched);
+      var duration = parseInt(el.getAttribute('data-lesson-seconds') || '0', 10);
+      if (duration > 0) total = Math.min(total, duration);
+      return total;
     }
     function send(extra) {
       var payload = {
-        watched_seconds: Math.round(watchedTotal()),
+        watched_seconds: watchedTotal(),
         last_position: media ? Math.floor(media.currentTime || 0) : 0
       };
       if (extra) payload.complete = extra;
@@ -102,6 +105,8 @@
         credentials: 'same-origin'
       }).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
         if (!data) return;
+        // The server is authoritative for stored watched time.
+        if (typeof data.watched_seconds === 'number') watched = data.watched_seconds;
         var bar = document.querySelector('[data-course-progress]');
         if (bar) bar.style.width = data.course_percent + '%';
         var txt = document.querySelector('[data-course-progress-text]');
@@ -117,15 +122,18 @@
         try { media.currentTime = parseInt(media.getAttribute('data-start-position'), 10) || 0; } catch (e) {}
       }
       media.addEventListener('play', function () { lastTick = Date.now(); });
+      media.addEventListener('playing', function () { lastTick = Date.now(); });
+      media.addEventListener('seeking', function () { lastTick = Date.now(); });
       media.addEventListener('pause', function () { send(); });
       media.addEventListener('ended', function () { send(); });
-      if (media.tagName === 'VIDEO') media.addEventListener('timeupdate', function () { lastTick = Date.now(); watched = Math.max(watched, media.currentTime); });
+      // Keep ticking while playing even without timeupdate events (background tabs).
+      setInterval(function () { if (media && !media.paused) tick(); }, 1000);
     }
     setInterval(function () { if (!media || !media.paused) send(); }, 15000);
     window.addEventListener('beforeunload', function () {
       if (navigator.sendBeacon) {
         var fd = new FormData();
-        fd.append('watched_seconds', Math.round(watchedTotal()));
+        fd.append('watched_seconds', watchedTotal());
         fd.append('last_position', media ? Math.floor(media.currentTime || 0) : 0);
         fd.append('_token', csrf);
         navigator.sendBeacon(url, fd);

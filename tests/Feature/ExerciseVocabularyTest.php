@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Enrollment;
 use App\Models\Exercise;
 use App\Models\ExerciseAttempt;
 use App\Models\Question;
@@ -22,10 +23,21 @@ class ExerciseVocabularyTest extends TestCase
         $this->seed();
     }
 
+    private function enrollInExerciseCourse(User $student, Exercise $exercise): void
+    {
+        if ($exercise->course_id) {
+            Enrollment::query()->firstOrCreate(
+                ['user_id' => $student->id, 'course_id' => $exercise->course_id],
+                ['source' => 'free', 'status' => 'active', 'enrolled_at' => now()],
+            );
+        }
+    }
+
     public function test_objective_exercise_is_graded_automatically(): void
     {
         $student = User::where('role', 'student')->firstOrFail();
         $exercise = Exercise::where('slug', 'b1-present-simple-demo')->firstOrFail();
+        $this->enrollInExerciseCourse($student, $exercise);
         $answers = [];
         foreach ($exercise->questions as $question) {
             $answers[$question->id] = $question->correct_answer;
@@ -59,6 +71,7 @@ class ExerciseVocabularyTest extends TestCase
     {
         $student = User::where('role', 'student')->firstOrFail();
         $exercise = Exercise::where('slug', 'b2-writing-self-intro-demo')->firstOrFail();
+        $this->enrollInExerciseCourse($student, $exercise);
         $question = Question::create(['exercise_id' => $exercise->id, 'type' => 'essay', 'question' => 'Write about yourself', 'correct_answer' => '', 'points' => 10]);
 
         $this->actingAs($student)->post(route('exercises.submit', $exercise->slug), ['answers' => [$question->id => 'My name is ...']]);

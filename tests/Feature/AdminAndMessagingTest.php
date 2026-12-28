@@ -211,8 +211,13 @@ class AdminAndMessagingTest extends TestCase
 
         $this->actingAs($this->student)->post(route('community.store'), ['title' => 'My question', 'body' => 'How to study?', 'category' => 'general', 'type' => 'question'])->assertRedirect();
         $post = CommunityPost::where('title', 'My question')->firstOrFail();
+        // New posts wait for moderation by default.
+        $this->assertSame('pending', $post->fresh()->status);
 
         $this->actingAs($this->student)->post(route('admin.moderation.posts.update', $post), ['status' => 'hidden'])->assertForbidden();
+        $this->assertSame('pending', $post->fresh()->status);
+
+        $this->actingAs($this->admin)->post(route('admin.moderation.posts.update', $post), ['status' => 'published'])->assertRedirect();
         $this->assertSame('published', $post->fresh()->status);
 
         $this->actingAs($this->admin)->post(route('admin.moderation.posts.update', $post), ['status' => 'hidden'])->assertRedirect();

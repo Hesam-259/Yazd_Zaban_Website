@@ -68,6 +68,36 @@ if (! function_exists('locale_date')) {
     }
 }
 
+if (! function_exists('local_to_utc')) {
+    /** Interpret a date/time entered in the site timezone and return a UTC 'Y-m-d H:i:s' string. */
+    function local_to_utc($value, ?string $tz = null): ?string
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        $tz = $tz ?: (string) site_setting('timezone', 'Asia/Tehran');
+        if ($value instanceof CarbonInterface) {
+            return $value->copy()->setTimezone($tz)->utc()->format('Y-m-d H:i:s');
+        }
+
+        return Carbon::parse((string) $value, $tz)->utc()->format('Y-m-d H:i:s');
+    }
+}
+
+if (! function_exists('utc_to_local_input')) {
+    /** Format a stored UTC timestamp for a datetime-local input in the site timezone. */
+    function utc_to_local_input($value, ?string $tz = null): string
+    {
+        if (! $value) {
+            return '';
+        }
+        $tz = $tz ?: (string) site_setting('timezone', 'Asia/Tehran');
+        $d = $value instanceof CarbonInterface ? $value->copy() : Carbon::parse((string) $value);
+
+        return $d->setTimezone($tz)->format('Y-m-d\\TH:i');
+    }
+}
+
 if (! function_exists('display_number')) {
     function display_number(string|int $value): string
     {

@@ -33,6 +33,9 @@ class VocabularyController extends Controller
 
     public function deck(Request $request, VocabularyDeck $deck)
     {
+        if (! feature_enabled('vocabulary')) {
+            abort(404);
+        }
         abort_unless($deck->is_public || $request->user()->isAdmin(), 404);
         $entries = UserVocabulary::query()->where('user_id', $request->user()->id)->whereIn('word_id', $deck->words()->pluck('id'))->get()->keyBy('word_id');
 
@@ -41,6 +44,9 @@ class VocabularyController extends Controller
 
     public function addWord(Request $request, VocabularyWord $word)
     {
+        if (! feature_enabled('vocabulary')) {
+            abort(404);
+        }
         $this->vocabulary->addWord($request->user(), $word);
 
         return back()->with('status', __('Saved.'));
@@ -62,6 +68,9 @@ class VocabularyController extends Controller
 
     public function review(Request $request)
     {
+        if (! feature_enabled('vocabulary')) {
+            abort(404);
+        }
         $data = $request->validate([
             'entry_id' => ['required', 'integer'],
             'result' => ['required', 'in:correct,wrong'],
@@ -74,6 +83,9 @@ class VocabularyController extends Controller
 
     public function myWords(Request $request)
     {
+        if (! feature_enabled('vocabulary')) {
+            abort(404);
+        }
         $query = UserVocabulary::query()->where('user_id', $request->user()->id)->with('word.deck');
         if (in_array($request->input('status'), ['learning', 'known', 'difficult'], true)) {
             $query->where('status', $request->input('status'));

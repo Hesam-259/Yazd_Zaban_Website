@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class DiscussionRegistration extends Model
 {
-    protected $fillable = ['discussion_session_id', 'user_id', 'status', 'payment_status', 'booked_at', 'cancelled_at'];
+    protected $fillable = ['discussion_session_id', 'user_id', 'order_id', 'status', 'payment_status', 'booked_at', 'cancelled_at'];
 
     protected function casts(): array
     {

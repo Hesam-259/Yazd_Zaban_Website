@@ -38,9 +38,8 @@ class EnrollmentController extends Controller
         try {
             $order = $this->payments->createOrder($user, $course, $data['coupon'] ?? null);
 
-            if ($order->total_amount === 0) {
-                $order->update(['status' => 'paid', 'paid_at' => now(), 'reference' => 'COUPON-'.$order->id]);
-                $this->payments->activate($order);
+            if ((int) $order->total_amount === 0) {
+                $this->payments->completeZeroValueOrder($order);
 
                 return redirect()->route('learn.course', $course->slug)->with('status', __('payment.paid'));
             }

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Models\ClassSlot;
 use App\Models\User;
+use App\Services\SchedulingService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 
@@ -60,8 +61,8 @@ class ClassSlotController extends CrudController
             ['name' => 'type', 'label' => __('Type'), 'type' => 'select', 'options' => ['private' => __('Private'), 'group' => __('Group')]],
             ['name' => 'level', 'label' => __('Level'), 'type' => 'select', 'options' => ['' => '—'] + array_combine(config('yazd.levels'), config('yazd.levels'))],
             ['name' => 'format', 'label' => __('Format'), 'type' => 'select', 'options' => ['online' => __('Online'), 'in_person' => __('In person')]],
-            ['name' => 'starts_at', 'label' => 'Starts at (UTC)', 'type' => 'datetime-local', 'required' => true],
-            ['name' => 'ends_at', 'label' => 'Ends at (UTC)', 'type' => 'datetime-local', 'required' => true],
+            ['name' => 'starts_at', 'label' => 'Starts at (site time)', 'type' => 'datetime-local', 'required' => true],
+            ['name' => 'ends_at', 'label' => 'Ends at (site time)', 'type' => 'datetime-local', 'required' => true],
             ['name' => 'capacity', 'label' => __('Capacity'), 'type' => 'number', 'required' => true],
             ['name' => 'price', 'label' => __('Price').' (Toman)', 'type' => 'number'],
             ['name' => 'location', 'label' => 'Location', 'type' => 'text'],
@@ -91,13 +92,12 @@ class ClassSlotController extends CrudController
     protected function prepareData(array $data, ?Model $record, Request $request): array
     {
         $data['price'] = $data['price'] ?? 0;
-        // Prevent overlapping schedules for the same teacher.
-        $overlap = ClassSlot::query()->where('teacher_id', $data['teacher_id'])
-            ->when($record, fn ($q) => $q->where('id', '!=', $record->id))
-            ->where('starts_at', '<', $data['ends_at'])->where('ends_at', '>', $data['starts_at'])->exists();
-        if ($overlap) {
-            throw new \RuntimeException(__('This time overlaps another class for this teacher.'));
-        }
+        // Centralized conflict check: class, discussion and (for teacher self-booking) availability.
+        app(SchedulingService::class)->assertNoConflict([
+            'teacher_id' => (int) $data['teacher_id'],
+            'starts_at' => $data['starts_at'],
+            'ends_at' => $data['ends_at'],
+        ], 'class', $record?->id, false);
 
         return $data;
     }

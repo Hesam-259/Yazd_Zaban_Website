@@ -28,10 +28,10 @@
     @empty
         <p class="small muted">{{ __('No items yet.') }}</p>
     @endforelse
-    @if($order->status === 'paid')
+    @if(in_array($order->status, ['paid', 'partially_refunded'], true) && ($refundable ?? 0) > 0)
         <form method="POST" action="{{ route('admin.orders.refund', $order) }}" class="form-grid" style="margin-top:1rem">
             @csrf
-            <div class="field"><label for="amount">{{ __('Amount') }} ({{ __('Toman') }})</label><input id="amount" type="number" name="amount" min="1" max="{{ $order->total_amount }}" value="{{ $order->total_amount }}" required></div>
+            <div class="field"><label for="amount">{{ __('Amount') }} ({{ __('Toman') }})</label><input id="amount" type="number" name="amount" min="1" max="{{ $refundable }}" value="{{ $refundable }}" required></div>
             <div class="field"><label for="reason">{{ __('Reason') }}</label><textarea id="reason" name="reason" required></textarea></div>
             <p class="small muted" style="margin:0">{{ __('This records the refund decision only. The money return must be performed in the payment gateway panel.') }}</p>
             <button class="btn" type="submit">{{ __('Create refund request') }}</button>

@@ -18,7 +18,7 @@
             @if($lesson->objectives)<p class="muted">{{ $lesson->objectives }}</p>@endif
             @php($progressUrl = route('learn.progress', [$course->slug, $lesson->id]))
             @php($durationSeconds = $lesson->duration_minutes * 60)
-            <div data-progress-url="{{ $progressUrl }}" data-lesson-seconds="{{ $durationSeconds }}">
+            <div data-progress-url="{{ $progressUrl }}" data-lesson-seconds="{{ $durationSeconds }}" data-watched-seconds="{{ (int) ($progress?->watched_seconds ?? 0) }}">
                 @if($lesson->type === 'video')
                     @if($lesson->media_url)
                         <video class="media-frame" controls preload="metadata" playsinline data-start-position="{{ $progress?->last_position_seconds ?? 0 }}" src="{{ $lesson->media_url }}">

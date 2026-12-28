@@ -9,9 +9,14 @@ class LearningResource extends Model
     protected $table = 'resources';
 
     protected $fillable = [
-        'category_id', 'title', 'slug', 'type', 'level', 'summary', 'body', 'file_path', 'media_url',
+        'category_id', 'course_id', 'title', 'slug', 'type', 'level', 'summary', 'body', 'file_path', 'media_url',
         'is_free', 'is_published', 'downloads', 'meta_title', 'meta_description',
     ];
+
+    public function course()
+    {
+        return $this->belongsTo(Course::class);
+    }
 
     protected function casts(): array
     {

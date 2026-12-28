@@ -6,10 +6,15 @@ use App\Http\Controllers\Controller;
 use App\Models\ClassSlot;
 use App\Models\DiscussionSession;
 use App\Models\TeacherAvailability;
+use App\Services\AuditService;
+use App\Services\SchedulingService;
 use Illuminate\Http\Request;
+use RuntimeException;
 
 class ScheduleController extends Controller
 {
+    public function __construct(private SchedulingService $scheduling) {}
+
     public function index(Request $request)
     {
         $teacher = $request->user();
@@ -28,7 +33,19 @@ class ScheduleController extends Controller
             'start_time' => ['required', 'date_format:H:i'],
             'end_time' => ['required', 'date_format:H:i', 'after:start_time'],
         ]);
-        $request->user()->hasMany(TeacherAvailability::class, 'teacher_id')->create($data);
+        $teacher = $request->user();
+        // Prevent overlapping availability periods on the same weekday.
+        $overlap = TeacherAvailability::query()
+            ->where('teacher_id', $teacher->id)
+            ->where('weekday', $data['weekday'])
+            ->where('start_time', '<', $data['end_time'])
+            ->where('end_time', '>', $data['start_time'])
+            ->exists();
+        if ($overlap) {
+            return back()->withInput()->withErrors(['start_time' => __('This period overlaps another availability period.')]);
+        }
+        TeacherAvailability::create($data + ['teacher_id' => $teacher->id, 'is_active' => true]);
+        AuditService::log('teacher.availability.create', null, $data);
 
         return back()->with('status', __('Saved.'));
     }
@@ -37,6 +54,7 @@ class ScheduleController extends Controller
     {
         abort_unless($availability->teacher_id === $request->user()->id, 403);
         $availability->delete();
+        AuditService::log('teacher.availability.delete', null, ['id' => $availability->id]);
 
         return back()->with('status', __('Saved.'));
     }
@@ -48,20 +66,33 @@ class ScheduleController extends Controller
             'type' => ['required', 'in:private,group'],
             'level' => ['nullable', 'in:'.implode(',', config('yazd.levels'))],
             'format' => ['required', 'in:online,in_person'],
-            'starts_at' => ['required', 'date', 'after:now'],
+            'starts_at' => ['required', 'date'],
             'ends_at' => ['required', 'date', 'after:starts_at'],
             'capacity' => ['required', 'integer', 'min:1', 'max:100'],
             'price' => ['required', 'integer', 'min:0'],
             'location' => ['nullable', 'string', 'max:255'],
             'meeting_url' => ['nullable', 'url', 'max:500'],
         ]);
-        // Prevent overlapping slots for the same teacher.
-        $overlap = ClassSlot::query()->where('teacher_id', $request->user()->id)
-            ->where('starts_at', '<', $data['ends_at'])->where('ends_at', '>', $data['starts_at'])->exists();
-        if ($overlap) {
-            return back()->withInput()->withErrors(['starts_at' => __('This time overlaps another class.')]);
+        // Form input is in the site timezone; store UTC.
+        $data['starts_at'] = local_to_utc($data['starts_at']);
+        $data['ends_at'] = local_to_utc($data['ends_at']);
+        if ($data['ends_at'] <= $data['starts_at']) {
+            return back()->withInput()->withErrors(['ends_at' => __('The end time must be later than the start time.')]);
         }
-        ClassSlot::create($data + ['teacher_id' => $request->user()->id, 'is_published' => true]);
+        if ($data['starts_at'] <= now()->utc()->format('Y-m-d H:i:s')) {
+            return back()->withInput()->withErrors(['starts_at' => __('The start time must be in the future.')]);
+        }
+        try {
+            $this->scheduling->assertNoConflict([
+                'teacher_id' => $request->user()->id,
+                'starts_at' => $data['starts_at'],
+                'ends_at' => $data['ends_at'],
+            ], 'class', null, true);
+        } catch (RuntimeException $e) {
+            return back()->withInput()->withErrors(['starts_at' => $e->getMessage()]);
+        }
+        $slot = ClassSlot::create($data + ['teacher_id' => $request->user()->id, 'is_published' => true]);
+        AuditService::log('teacher.slot.create', $slot, ['starts_at' => $data['starts_at'], 'ends_at' => $data['ends_at']]);
 
         return back()->with('status', __('Saved.'));
     }
@@ -69,10 +100,11 @@ class ScheduleController extends Controller
     public function destroySlot(Request $request, ClassSlot $slot)
     {
         abort_unless($slot->teacher_id === $request->user()->id, 403);
-        if ($slot->bookings()->whereIn('status', ['confirmed', 'pending_payment'])->exists()) {
+        if ($slot->bookings()->whereIn('status', ClassSlot::OCCUPYING_STATUSES)->exists()) {
             return back()->withErrors(['slot' => __('This class has active bookings and cannot be deleted.')]);
         }
         $slot->delete();
+        AuditService::log('teacher.slot.delete', $slot, ['id' => $slot->id]);
 
         return back()->with('status', __('Saved.'));
     }

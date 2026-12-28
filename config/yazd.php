@@ -39,6 +39,9 @@ return [
         'footer_note' => 'محتوای نمایشی این نسخه برای توسعه و آزمایش است.',
         'booking_cancellation_hours' => '24',
         'booking_waitlist_enabled' => '1',
+        'order_payment_ttl_minutes' => '30',
+        'waitlist_payment_deadline_minutes' => '60',
+        'community_require_approval' => '1',
         'certificate_disclaimer' => 'گواهی‌های یزد زبان گواهی پایان دوره داخلی هستند و اعتبار رسمی IELTS، TOEFL یا دانشگاهی ندارند.',
         'registration_open' => '1',
         'referral_enabled' => '0',
@@ -88,6 +91,10 @@ return [
     'payment' => [
         // unconfigured | zarinpal  (test is forced automatically only in the testing environment)
         'gateway' => env('PAYMENT_GATEWAY', 'unconfigured'),
+        // All database prices, orders, discounts and refunds are stored in Toman (IRT).
+        'base_currency' => 'IRT',
+        'toman_to_rial' => 10,
+        // Currency unit sent to the gateway API. Zarinpal REST v4 expects Rial (IRR).
         'currency' => 'IRR',
         'zarinpal' => [
             'merchant_id' => env('ZARINPAL_MERCHANT_ID'),
@@ -108,5 +115,10 @@ return [
     'placement' => [
         // minimum percentage => recommended level, highest first
         'boundaries' => ['C2' => 80, 'C1' => 65, 'B2' => 45, 'B1' => 0],
+    ],
+
+    'progress' => [
+        // Extra seconds allowed per progress report, on top of observed wall-clock time.
+        'grace_seconds' => 5,
     ],
 ];

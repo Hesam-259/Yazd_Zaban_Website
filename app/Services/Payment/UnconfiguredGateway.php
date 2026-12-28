@@ -22,7 +22,7 @@ class UnconfiguredGateway implements PaymentGateway
         throw new PaymentException(__('payment.not_configured'));
     }
 
-    public function verify(Order $order, array $callback): PaymentResult
+    public function verify(Order $order, array $callback, ?string $expectedAuthority = null): PaymentResult
     {
         return new PaymentResult(false, null, __('payment.not_configured'));
     }

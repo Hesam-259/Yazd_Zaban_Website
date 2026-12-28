@@ -36,6 +36,9 @@ class MessageController extends Controller
 
     public function show(Request $request, Conversation $conversation)
     {
+        if (! feature_enabled('messaging')) {
+            abort(404);
+        }
         abort_unless($conversation->involves($request->user()->id) || $request->user()->isAdmin(), 403);
         $conversation->messages()->where('sender_id', '!=', $request->user()->id)->whereNull('read_at')->update(['read_at' => now()]);
 
@@ -70,6 +73,9 @@ class MessageController extends Controller
 
     public function store(Request $request, Conversation $conversation)
     {
+        if (! feature_enabled('messaging')) {
+            abort(404);
+        }
         abort_unless($conversation->involves($request->user()->id), 403);
         $data = $request->validate(['body' => ['required', 'string', 'max:5000']]);
         $this->postMessage($conversation, $request->user(), $data['body']);

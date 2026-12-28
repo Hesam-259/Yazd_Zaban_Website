@@ -3,11 +3,43 @@
 namespace App\Http\Controllers;
 
 use App\Models\LearningResource;
+use App\Services\EnrollmentService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 
 class ResourceController extends Controller
 {
+    public function __construct(private EnrollmentService $enrollments) {}
+
+    /**
+     * Resource access policy (server-side):
+     * - Resource feature flag must be enabled.
+     * - Free resource: anyone.
+     * - Paid resource with a course: admin, the course teacher, or a user with active enrollment.
+     * - Paid resource without a course: administrators only.
+     */
+    public function canDownload($user, LearningResource $resource): bool
+    {
+        if (! feature_enabled('resources')) {
+            return false;
+        }
+        if ($resource->is_free) {
+            return true;
+        }
+        if (! $user || ! $user->is_active) {
+            return false;
+        }
+        if ($user->isAdmin()) {
+            return true;
+        }
+        if (! $resource->course_id) {
+            return false;
+        }
+        $course = $resource->course;
+
+        return $course ? $this->enrollments->hasAccess($user, $course) : false;
+    }
+
     public function index(Request $request)
     {
         if (! feature_enabled('resources')) {
@@ -30,7 +62,7 @@ class ResourceController extends Controller
         ]);
     }
 
-    public function show(string $slug)
+    public function show(Request $request, string $slug)
     {
         if (! feature_enabled('resources')) {
             abort(404);
@@ -39,25 +71,43 @@ class ResourceController extends Controller
 
         return view('resources.show', [
             'resource' => $resource,
+            'canDownload' => $this->canDownload($request->user(), $resource),
             'related' => LearningResource::published()->where('type', $resource->type)->where('id', '!=', $resource->id)->latest()->limit(4)->get(),
         ]);
     }
 
-    public function download(string $slug)
+    public function download(Request $request, string $slug)
     {
+        if (! feature_enabled('resources')) {
+            abort(404);
+        }
         $resource = LearningResource::published()->where('slug', $slug)->firstOrFail();
-        if (! $resource->is_free && ! auth()->check()) {
-            return redirect()->route('login')->with('status', __('auth.login_required'));
+
+        if (! $this->canDownload($request->user(), $resource)) {
+            if (! $request->user()) {
+                return redirect()->route('login')->with('status', __('auth.login_required'));
+            }
+            abort(403);
         }
         if (! $resource->file_path) {
             abort(404);
         }
+        abort_if(str_contains($resource->file_path, '..') || str_starts_with($resource->file_path, '/'), 404);
+
         $resource->increment('downloads');
-        if (is_file(public_path($resource->file_path))) {
-            return response()->download(public_path($resource->file_path));
+
+        // Private storage first; legacy public files remain readable for already uploaded content.
+        if (Storage::disk('local')->exists($resource->file_path)) {
+            return Storage::disk('local')->download($resource->file_path, basename($resource->file_path), [
+                'X-Content-Type-Options' => 'nosniff',
+                'Cache-Control' => 'private, no-store',
+            ]);
         }
         if (Storage::disk('public')->exists($resource->file_path)) {
-            return Storage::disk('public')->download($resource->file_path);
+            return Storage::disk('public')->download($resource->file_path, basename($resource->file_path), [
+                'X-Content-Type-Options' => 'nosniff',
+                'Cache-Control' => 'private, no-store',
+            ]);
         }
         abort(404);
     }

@@ -6,11 +6,11 @@ use Illuminate\Database\Eloquent\Model;
 
 class Payment extends Model
 {
-    protected $fillable = ['order_id', 'gateway', 'authority', 'reference_id', 'amount', 'status', 'payload', 'verified_at'];
+    protected $fillable = ['order_id', 'gateway', 'authority', 'reference_id', 'amount', 'status', 'payload', 'verified_at', 'expires_at'];
 
     protected function casts(): array
     {
-        return ['payload' => 'array', 'verified_at' => 'datetime'];
+        return ['payload' => 'array', 'verified_at' => 'datetime', 'expires_at' => 'datetime'];
     }
 
     public function order()
