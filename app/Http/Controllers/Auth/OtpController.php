@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Auth;
 
 use App\Exceptions\OtpException;
 use App\Http\Controllers\Controller;
+use App\Models\OtpCode;
 use App\Models\Referral;
 use App\Models\User;
 use App\Services\OtpService;
@@ -43,6 +44,19 @@ class OtpController extends Controller
         } catch (OtpException $e) {
             return back()->withInput()->withErrors(['phone' => $e->getMessage()]);
         } catch (\Throwable) {
+            $phone = $this->otp->normalizePhone($data['phone']);
+            $persisted = OtpCode::query()->where('phone', $phone)->where('purpose', 'login')->latest('id')->first();
+            if ($persisted && ! $persisted->consumed_at && ! $persisted->expires_at->isPast()
+                && in_array($persisted->delivery_status, ['pending', 'failed', 'sending'], true)) {
+                // The OTP is safely stored. Keep the verification session and let otp:deliver retry.
+                $request->session()->put('otp_phone', $phone);
+                if ($request->filled('ref')) {
+                    $request->session()->put('ref_code', Str::upper((string) $request->input('ref')));
+                }
+
+                return redirect()->route('auth.verify')->with('status', __('One-time code requested. SMS delivery is pending and will be retried.'));
+            }
+
             return back()->withInput()->withErrors(['phone' => __('auth.sms_failed')]);
         }
     }

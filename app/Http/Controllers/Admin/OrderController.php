@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Exceptions\PaymentException;
 use App\Http\Controllers\Controller;
 use App\Models\Order;
+use App\Models\Payment;
 use App\Models\Refund;
 use App\Services\AuditService;
 use App\Services\PaymentService;
@@ -66,6 +67,22 @@ class OrderController extends Controller
             return back()->withErrors(['refund' => $e->getMessage()]);
         }
         AuditService::log('admin.refund.update', $updated, $data);
+
+        return back()->with('status', __('Saved.'));
+    }
+
+    public function reconcile(Request $request, Order $order, Payment $payment)
+    {
+        abort_unless((int) $payment->order_id === (int) $order->id, 404);
+        $data = $request->validate([
+            'decision' => ['required', 'in:verify,release'],
+            'reason' => ['required', 'string', 'max:1000'],
+        ]);
+        try {
+            $this->payments->resolveReconciliation($payment, $request->user(), $data['decision'], $data['reason']);
+        } catch (PaymentException $e) {
+            return back()->withErrors(['payment' => $e->getMessage()]);
+        }
 
         return back()->with('status', __('Saved.'));
     }

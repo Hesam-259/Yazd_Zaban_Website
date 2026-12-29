@@ -60,6 +60,10 @@ class MediaService
     /** A file that is still referenced by content cannot be deleted. */
     public function isInUse(MediaAsset $asset): bool
     {
+        // Another media record can point to the same physical file.
+        if (MediaAsset::query()->where('id', '!=', $asset->id)->where('disk', $asset->disk)->where('path', $asset->path)->exists()) {
+            return true;
+        }
         $needles = ['%'.$asset->path.'%', '%'.basename($asset->path).'%'];
 
         $checks = [
@@ -92,7 +96,12 @@ class MediaService
         if ($this->isInUse($asset)) {
             throw new RuntimeException(__('media.in_use'));
         }
-        Storage::disk($asset->disk)->delete($asset->path);
+        $disk = Storage::disk($asset->disk);
+        $existed = $disk->exists($asset->path);
+        $deleted = $disk->delete($asset->path);
+        if (! $deleted && $existed) {
+            throw new RuntimeException(__('media.delete_failed'));
+        }
         $asset->delete();
     }
 }

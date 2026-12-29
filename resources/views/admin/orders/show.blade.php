@@ -16,7 +16,25 @@
 <div class="card" style="margin-top:1rem">
     <h2>{{ __('Payments') }}</h2>
     @forelse($order->payments as $payment)
-        <div class="list-item"><span><span class="ltr">{{ $payment->gateway }}</span> · {{ display_number(number_format($payment->amount)) }} {{ __('Toman') }} @if($payment->reference_id)<span class="small muted ltr">· {{ $payment->reference_id }}</span>@endif</span><span class="badge {{ $payment->status === 'verified' ? 'badge-ok' : 'badge-warn' }}">{{ $payment->status }}</span></div>
+        <div class="card" style="margin-bottom:.8rem">
+            <div class="row-between"><strong><span class="ltr">{{ $payment->gateway }}</span> #{{ display_number($payment->id) }}</strong><span class="badge {{ $payment->status === 'verified' ? 'badge-ok' : (in_array($payment->status, ['reconciliation_required', 'verifying'], true) ? 'badge-warn' : '') }}">{{ $payment->status }}</span></div>
+            <div class="small">{{ __('Amount') }}: {{ display_number(number_format($payment->amount)) }} {{ __('Toman') }} · {{ __('Authority') }}: <span class="ltr">{{ $payment->authority ?? '—' }}</span> · {{ __('Reference') }}: <span class="ltr">{{ $payment->reference_id ?? '—' }}</span></div>
+            <div class="small muted">{{ __('Created') }}: {{ locale_date($payment->created_at, 'Y-m-d H:i:s') }} · {{ __('Verified') }}: {{ locale_date($payment->verified_at, 'Y-m-d H:i:s') }} · {{ __('Attempts') }}: {{ display_number((int) $payment->verification_attempts) }}</div>
+            @if($payment->verification_started_at || $payment->verification_lease_expires_at)<div class="small muted">{{ __('Verification start') }}: {{ locale_date($payment->verification_started_at, 'Y-m-d H:i:s') }} · {{ __('Lease ends') }}: {{ locale_date($payment->verification_lease_expires_at, 'Y-m-d H:i:s') }}</div>@endif
+            @if($payment->payload)<details style="margin-top:.4rem"><summary class="small">{{ __('Callback evidence') }}</summary><pre class="small" style="white-space:pre-wrap;overflow-wrap:anywhere">{{ json_encode($payment->payload, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT) }}</pre></details>@endif
+            @if($payment->status === 'reconciliation_required')
+                <form method="POST" action="{{ route('admin.orders.reconcile', [$order, $payment]) }}" class="form-grid" style="margin-top:.8rem">
+                    @csrf
+                    <div class="field"><label for="decision-{{ $payment->id }}">{{ __('Decision') }}</label><select id="decision-{{ $payment->id }}" name="decision" required>
+                        <option value="verify">{{ __('Verify with payment gateway') }}</option>
+                        <option value="release">{{ __('Record as not paid and allow a new attempt') }}</option>
+                    </select></div>
+                    <div class="field"><label for="reason-{{ $payment->id }}">{{ __('Reason') }}</label><textarea id="reason-{{ $payment->id }}" name="reason" required></textarea></div>
+                    <p class="small muted" style="margin:0">{{ __('Verify always asks the gateway API. Release is only for an unverified attempt after checking the gateway panel.') }}</p>
+                    <button class="btn" type="submit">{{ __('Submit reconciliation decision') }}</button>
+                </form>
+            @endif
+        </div>
     @empty
         <p class="small muted">{{ __('No items yet.') }}</p>
     @endforelse

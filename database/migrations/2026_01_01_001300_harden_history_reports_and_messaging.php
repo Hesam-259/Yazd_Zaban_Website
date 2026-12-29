@@ -1,5 +1,6 @@
 <?php
 
+use App\Support\ProductionSchema;
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
@@ -17,16 +18,9 @@ return new class extends Migration
         }
 
         // A revoked certificate must stay as a historical row. New issuance creates a new row.
-        if (Schema::hasIndex('certificates', ['user_id', 'course_id'], 'unique')) {
-            Schema::table('certificates', function (Blueprint $table) {
-                $table->dropUnique(['user_id', 'course_id']);
-            });
-        }
-        if (! Schema::hasIndex('certificates', ['user_id', 'course_id'])) {
-            Schema::table('certificates', function (Blueprint $table) {
-                $table->index(['user_id', 'course_id']);
-            });
-        }
+        // Add the single-column user_id index first: MySQL uses the old composite unique
+        // index to support certificates_user_id_foreign and refuses to drop it otherwise.
+        ProductionSchema::ensureCertificateHistoryIndexes();
 
         if (! Schema::hasColumn('reports', 'open_key')) {
             Schema::table('reports', function (Blueprint $table) {

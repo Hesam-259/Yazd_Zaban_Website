@@ -10,7 +10,8 @@
             <h1>{{ $resource->title }}</h1>
             @if($resource->summary)<p class="muted" style="font-size:1.05rem">{{ $resource->summary }}</p>@endif
             @if($canDownload)
-                @if($resource->media_url)
+                @php($resourceMediaExternal = $resource->media_url && preg_match('#^(https?:)?//#i', trim((string) $resource->media_url)))
+                @if($resource->media_url && (! $resourceMediaExternal || $resource->is_free))
                     <p><a class="btn btn-outline" href="{{ protected_media_url('resource', $resource->id, 'media_url', $resource->media_url) }}" rel="noopener noreferrer" target="_blank">{{ __('View media') }}</a></p>
                 @endif
                 @if($resource->body)

@@ -9,6 +9,7 @@ use App\Models\Question;
 use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 
 class ExerciseService
@@ -20,13 +21,13 @@ class ExerciseService
             // Global lock order: user -> exercise -> attempt.
             User::query()->whereKey($user->id)->lockForUpdate()->first();
             $lockedExercise = Exercise::query()->lockForUpdate()->findOrFail($exercise->id);
-            $active = ExerciseAttempt::query()
+            $cycleId = $this->cycleIdFor($user, $lockedExercise);
+            $activeQuery = ExerciseAttempt::query()
                 ->where('exercise_id', $lockedExercise->id)
                 ->where('user_id', $user->id)
-                ->where('status', 'in_progress')
-                ->latest('id')
-                ->lockForUpdate()
-                ->first();
+                ->where('status', 'in_progress');
+            $cycleId ? $activeQuery->where('cycle_id', $cycleId) : $activeQuery->whereNull('cycle_id');
+            $active = $activeQuery->latest('id')->lockForUpdate()->first();
 
             if ($active) {
                 if (! $this->attemptExpired($lockedExercise, $active)) {
@@ -44,7 +45,7 @@ class ExerciseService
             return ExerciseAttempt::create([
                 'exercise_id' => $lockedExercise->id,
                 'user_id' => $user->id,
-                'cycle_id' => $this->cycleIdFor($user, $lockedExercise),
+                'cycle_id' => $cycleId,
                 'question_order' => $questionIds,
                 'question_snapshot' => $questions,
                 'exercise_snapshot' => $this->snapshotExercise($lockedExercise),
@@ -54,6 +55,11 @@ class ExerciseService
                 'started_at' => now(),
             ]);
         });
+    }
+
+    public function cycleIdForUser(User $user, Exercise $exercise): ?int
+    {
+        return $this->cycleIdFor($user, $exercise);
     }
 
     private function cycleIdFor(User $user, Exercise $exercise): ?int
@@ -82,6 +88,8 @@ class ExerciseService
             'question' => $q->question,
             'image_path' => $q->image_path,
             'audio_url' => $q->audio_url,
+            'image_media' => $this->snapshotMedia($q->image_path),
+            'audio_media' => $this->snapshotMedia($q->audio_url),
             'options' => $q->options ?? [],
             'correct_answer' => $q->correct_answer,
             'explanation' => $q->explanation,
@@ -90,19 +98,108 @@ class ExerciseService
         ])->values()->all();
     }
 
+    /** Copy local question media to an immutable private path so later edits do not alter an attempt. */
+    private function snapshotMedia(?string $value): ?array
+    {
+        if (! $value) {
+            return null;
+        }
+        $raw = trim((string) $value);
+        if (preg_match('#^(https?:)?//#i', $raw) || str_starts_with($raw, 'data:')) {
+            return ['external' => $raw, 'path' => null];
+        }
+        $path = ltrim($raw, '/');
+        if (str_starts_with($path, 'storage/')) {
+            $path = substr($path, 8);
+        }
+        if ($path === '' || str_contains($path, '..') || str_contains($path, "\0") || ! preg_match('#^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$#', $path)) {
+            return ['external' => null, 'path' => null, 'original' => $raw];
+        }
+        $disk = null;
+        foreach (['local', 'public'] as $candidate) {
+            if (Storage::disk($candidate)->exists($path)) {
+                $disk = $candidate;
+                break;
+            }
+        }
+        if (! $disk) {
+            return ['external' => null, 'path' => null, 'original' => $raw];
+        }
+        try {
+            $hash = hash_file('sha256', Storage::disk($disk)->path($path)) ?: sha1($path);
+            $extension = pathinfo($path, PATHINFO_EXTENSION);
+            $snapshotPath = 'attempt-media/'.$hash.($extension ? '.'.$extension : '');
+            if (! Storage::disk('local')->exists($snapshotPath)) {
+                $stream = Storage::disk($disk)->readStream($path);
+                if (is_resource($stream)) {
+                    Storage::disk('local')->writeStream($snapshotPath, $stream);
+                    if (is_resource($stream)) {
+                        fclose($stream);
+                    }
+                }
+            }
+            if (Storage::disk('local')->exists($snapshotPath)) {
+                return ['external' => null, 'path' => $snapshotPath, 'original' => $raw];
+            }
+        } catch (\Throwable) {
+            // Fall back to the original reference; access is still checked per request.
+        }
+
+        return ['external' => null, 'path' => null, 'original' => $raw];
+    }
+
     /** @return array<string, mixed> */
     public function snapshotExercise(Exercise $exercise): array
     {
         return [
             'title' => $exercise->title,
+            'slug' => $exercise->slug,
             'type' => $exercise->type,
+            'level' => $exercise->level,
+            'difficulty' => $exercise->difficulty,
             'instructions' => $exercise->instructions,
             'passage' => $exercise->passage,
             'media_url' => $exercise->media_url,
+            'media_snapshot' => $this->snapshotMedia($exercise->media_url),
             'time_limit_minutes' => $exercise->time_limit_minutes,
             'randomized' => (bool) $exercise->randomized,
+            'is_published' => (bool) $exercise->is_published,
+            'course_id' => $exercise->course_id,
+            'created_by' => $exercise->created_by,
             'content_version' => (int) ($exercise->content_version ?: 1),
         ];
+    }
+
+    /** Build a read-only Exercise model from the immutable attempt snapshot. */
+    public function exerciseForAttempt(ExerciseAttempt $attempt): Exercise
+    {
+        $snapshot = is_array($attempt->exercise_snapshot) ? $attempt->exercise_snapshot : [];
+        $current = $attempt->exercise;
+        $exercise = new Exercise;
+        $exercise->setAttribute('id', (int) $attempt->exercise_id);
+        $exercise->exists = true;
+        $exercise->fill([
+            'title' => $snapshot['title'] ?? $current?->title ?? __('Exercise'),
+            'slug' => $current?->slug ?? $snapshot['slug'] ?? (string) $attempt->exercise_id,
+            'type' => $snapshot['type'] ?? $current?->type ?? 'multiple_choice',
+            'level' => $snapshot['level'] ?? $current?->level ?? 'B1',
+            'difficulty' => $snapshot['difficulty'] ?? $current?->difficulty ?? 'medium',
+            'instructions' => $snapshot['instructions'] ?? $current?->instructions,
+            'passage' => $snapshot['passage'] ?? $current?->passage,
+            'media_url' => $snapshot['media_url'] ?? $current?->media_url,
+            'time_limit_minutes' => $snapshot['time_limit_minutes'] ?? $current?->time_limit_minutes,
+            'randomized' => $snapshot['randomized'] ?? (bool) ($current?->randomized ?? false),
+            'is_published' => $snapshot['is_published'] ?? (bool) ($current?->is_published ?? true),
+            'course_id' => $snapshot['course_id'] ?? $current?->course_id,
+            'created_by' => $snapshot['created_by'] ?? $current?->created_by,
+            'content_version' => $snapshot['content_version'] ?? $attempt->content_version ?? 1,
+        ]);
+        $exercise->setAttribute('snapshot_media', $snapshot['media_snapshot'] ?? null);
+        if ($current && $current->relationLoaded('course')) {
+            $exercise->setRelation('course', $current->course);
+        }
+
+        return $exercise;
     }
 
     public function attemptExpired(Exercise $exercise, ExerciseAttempt $attempt): bool
@@ -272,12 +369,13 @@ class ExerciseService
     public function questionsForAttempt(ExerciseAttempt $attempt)
     {
         $snapshot = $attempt->question_snapshot;
-        if (! is_array($snapshot) || $snapshot === []) {
+        $legacy = ! is_array($snapshot) || $snapshot === [];
+        if ($legacy) {
             $exercise = $attempt->exercise;
             $snapshot = $exercise ? $this->snapshotQuestions($exercise) : [];
         }
         $order = is_array($attempt->question_order) && $attempt->question_order ? $attempt->question_order : array_map(fn ($q) => (int) $q['id'], $snapshot);
-        $questions = collect($snapshot)->map(function ($data) {
+        $questions = collect($snapshot)->map(function ($data) use ($legacy) {
             $q = new Question([
                 'type' => $data['type'] ?? 'multiple_choice',
                 'question' => $data['question'] ?? '',
@@ -290,6 +388,9 @@ class ExerciseService
                 'position' => $data['position'] ?? 0,
             ]);
             $q->setAttribute('id', (int) ($data['id'] ?? 0));
+            $q->setAttribute('snapshot_image_media', $data['image_media'] ?? null);
+            $q->setAttribute('snapshot_audio_media', $data['audio_media'] ?? null);
+            $q->setAttribute('legacy_snapshot', $legacy);
 
             return $q;
         });

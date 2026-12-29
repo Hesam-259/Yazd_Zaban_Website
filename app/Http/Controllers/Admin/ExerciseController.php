@@ -115,12 +115,21 @@ class ExerciseController extends CrudController
 
         $data['slug'] = Exercise::uniqueSlug($data['title'], $record?->id);
         $data['created_by'] = $data['created_by'] ?? auth()->id();
+        if (! empty($data['media_url']) && preg_match('#^(https?:)?//#i', trim((string) $data['media_url']))) {
+            $course = $courseId ? Course::query()->find($courseId) : null;
+            if ($course && (int) $course->finalPrice() > 0) {
+                throw ValidationException::withMessages(['media_url' => __('External URLs are public and cannot protect paid exercise media. Upload it to private storage.')]);
+            }
+        }
 
         if (! empty($data['is_published'])) {
             $questions = $record ? $record->questions()->get() : collect();
             if ($questions->isEmpty()) {
                 throw ValidationException::withMessages(['is_published' => __('Add at least one valid question before publishing this exercise.')]);
             }
+            $manualExercise = in_array($data['type'], ['writing', 'speaking', 'pronunciation'], true);
+            $hasManual = false;
+            $hasObjective = false;
             foreach ($questions as $question) {
                 $errors = QuestionValidator::errors([
                     'type' => $question->type,
@@ -132,6 +141,18 @@ class ExerciseController extends CrudController
                 if ($errors !== []) {
                     throw ValidationException::withMessages(['is_published' => __('Fix invalid questions before publishing this exercise.')]);
                 }
+                if (in_array($question->type, ['essay', 'audio'], true)) {
+                    $hasManual = true;
+                }
+                if (in_array($question->type, ['multiple_choice', 'fill_blank', 'true_false'], true)) {
+                    $hasObjective = true;
+                }
+            }
+            if ($manualExercise && ! $hasManual) {
+                throw ValidationException::withMessages(['is_published' => __('Writing, speaking and pronunciation exercises need at least one essay or audio question before publishing.')]);
+            }
+            if (! $manualExercise && ! $hasObjective) {
+                throw ValidationException::withMessages(['is_published' => __('Auto-graded exercises need at least one objective question before publishing.')]);
             }
         }
 

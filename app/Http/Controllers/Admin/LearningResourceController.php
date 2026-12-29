@@ -78,7 +78,11 @@ class LearningResourceController extends CrudController
             'summary' => ['nullable', 'string', 'max:1000'],
             'body' => ['nullable', 'string', 'max:100000'],
             'file_path' => ['nullable', 'string', 'max:500', 'regex:/^(?!\/)(?!.*\.\.)[A-Za-z0-9_.\/-]+$/'],
-            'media_url' => ['nullable', 'url:http,https', 'max:500'],
+            'media_url' => ['nullable', 'url:http,https', 'max:500', function ($attribute, $value, $fail) {
+                if ($value && ! request()->boolean('is_free')) {
+                    $fail(__('External URLs are public and cannot protect paid resource media. Upload it to private storage.'));
+                }
+            }],
             'is_free' => ['nullable', 'boolean'],
             'is_published' => ['nullable', 'boolean'],
             'meta_title' => ['nullable', 'string', 'max:200'],

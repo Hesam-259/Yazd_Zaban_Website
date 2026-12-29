@@ -9,6 +9,7 @@ use App\Services\EnrollmentService;
 use App\Services\ProtectedMediaService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
+use Throwable;
 
 class SubmissionController extends Controller
 {
@@ -64,17 +65,29 @@ class SubmissionController extends Controller
                 return back()->withInput()->withErrors(['audio' => __('media.invalid_type')]);
             }
             $audioPath = $file->store('submissions/audio', 'local');
+            if (! $audioPath || ! Storage::disk('local')->exists($audioPath)) {
+                return back()->withInput()->withErrors(['audio' => __('media.upload_failed')]);
+            }
         }
-        $submission = Submission::create([
-            'user_id' => $request->user()->id,
-            'exercise_id' => $exercise?->id,
-            'course_id' => $exercise?->course_id,
-            'type' => $data['type'],
-            'prompt' => $data['prompt'] ?? $exercise?->instructions,
-            'audio_path' => $audioPath,
-            'text_content' => $data['text_content'] ?? null,
-            'status' => 'pending',
-        ]);
+        $submission = null;
+        try {
+            $submission = Submission::create([
+                'user_id' => $request->user()->id,
+                'exercise_id' => $exercise?->id,
+                'course_id' => $exercise?->course_id,
+                'type' => $data['type'],
+                'prompt' => $data['prompt'] ?? $exercise?->instructions,
+                'audio_path' => $audioPath,
+                'text_content' => $data['text_content'] ?? null,
+                'status' => 'pending',
+            ]);
+        } catch (Throwable $e) {
+            if ($audioPath) {
+                Storage::disk('local')->delete($audioPath);
+            }
+
+            return back()->withInput()->withErrors(['submission' => __('Could not save the submission.')]);
+        }
 
         return redirect()->route('submissions.show', $submission)->with('status', __('Saved.'));
     }

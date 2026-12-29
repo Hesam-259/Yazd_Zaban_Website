@@ -95,6 +95,7 @@ All database amounts are in Toman. `ZarinpalGateway` converts to Rial (x10) for 
 - Database work uses one global lock order to avoid deadlocks: user rows -> catalog/schedule item -> orders -> payments (ascending id) -> refunds/coupons/reservations -> booking holds -> enrollments/cycles -> progress/attempts/certificates. Keep this order when adding new transactional code.
 - A late successful callback for an expired or cancelled order is stored as `reconciliation_required`. The item is not activated. Administrators get a notification and must check the payment in the gateway panel and return the money manually. Review these payments on the admin order page.
 - While a payment is `verifying`, expiry and booking cancellation leave that attempt open. If the provider succeeds but the order changed at the same time, the payment is stored as `reconciliation_required` with its reference and the order stays cancelled. The customer order page shows the review state and does not offer a new pay button.
+- `reconciliation_required` blocks all new payment attempts for that order, including direct POST requests. A non-OK browser callback is untrusted: the service checks the provider API and does not fail a paid attempt. Verification leases use a fencing token. On the admin order page, an administrator resolves each unresolved payment with a reason: `verify` asks the provider API; `release` is allowed only when the provider has not verified the payment. Both decisions are written to the audit log.
 - Refund money is returned manually in the gateway panel. Update the refund status in the admin panel through the allowed states: `requested -> approved -> processing -> processed` (reject at `requested`/`approved`, fail at `processing`). Processed refunds cannot move backwards. Partial refunds keep access; full processed refunds revoke enrollment and certificates.
 - Cancelling an unpaid booking cancels its order and open payment attempts and releases the seat, coupon reservation and waitlist hold. Paid booking cancellation creates a refund request.
 - Course completion requires all lessons and, if enabled, a fully graded exercise attempt with at least 60%. Pending manual attempts do not count.
@@ -102,7 +103,7 @@ All database amounts are in Toman. `ZarinpalGateway` converts to Rial (x10) for 
 ## 4.3 Private files and OTP/registration policy
 
 - Paid resource files, protected lesson/exercise/question media and lesson attachments live on the private `local` disk. Lesson, exercise and question media are served only through `/media/protected/{type}/{id}/{field}`, which checks entitlement per request and supports HTTP Range/206 with `private, no-store` headers. Migrations `2026_01_01_001200_privatize_protected_files` and `2026_01_01_001400_remove_legacy_public_protected_files` copy legacy public files to `storage/app/private/...`, compare SHA-256 hashes and delete each public original only after a verified match. The pass is repeatable. Conflicts, missing files, skipped paths and failures are logged and block the migration. Before deploying legacy media, run `php artisan media:privatize --dry-run`, resolve every issue it lists, then run `php artisan migrate --force`. Check that the web server serves nothing directly from `storage/app`.
-- Paid resource detail pages show only teaser text to unauthorized visitors. Admin resource forms now include a course selector; paid resources without a course are admin-only.
+- Paid resource detail pages show only teaser text to unauthorized visitors. Admin resource forms now include a course selector; paid resources without a course are admin-only. Paid lessons, resources, exercises and question media reject public external URLs in admin validation; student views hide any legacy external URL on paid content. Free previews and free resources can still use public external media.
 - The media library stores images on the public disk by default, and audio/video/documents on the private disk. Choose visibility explicitly on upload.
 - OTP codes are hashed with an encrypted delivery payload saved before the SMS call. Delivery failures are retried by `otp:deliver` with bounded backoff; codes are never logged. OTP codes are consumed atomically and never returned in production. `OTP_DEV_CODE` is ignored in production. The hourly send quota is not reset by a successful login. `registration_open=0` blocks new accounts after OTP proof but allows existing users to log in; the OTP is not consumed when registration is closed or the account is disabled.
 - The service worker (cache `yz-shell-v5`) uses `X-Public-Cache: 1` as a positive cache marker. Authenticated responses send `X-Private-Response: 1` and `Cache-Control: private, no-store`. `/media/protected` is always private. The offline page is static HTML with no CSRF token or user data. Do not remove these headers.
@@ -110,7 +111,7 @@ All database amounts are in Toman. `ZarinpalGateway` converts to Rial (x10) for 
 
 ## 4.4 PHP and database compatibility
 
-`config/database.php` supports PHP 8.3 and PHP 8.4+: it uses `Pdo\Mysql::ATTR_SSL_CA` on PHP 8.4+ and falls back to `PDO::MYSQL_ATTR_SSL_CA` when `pdo_mysql` is enabled. Set `MYSQL_ATTR_SSL_CA` in `.env` only when your database requires a CA certificate. The test suite passed on PHP 8.3.6 and PHP 8.4.28 with SQLite. Composer's `config.platform.php` is set to `8.3.6`, so `composer install` resolves Symfony 7.4 packages compatible with PHP 8.3 while keeping Laravel 13.49.
+`config/database.php` supports PHP 8.3 and PHP 8.4+: it uses `Pdo\Mysql::ATTR_SSL_CA` on PHP 8.4+ and falls back to `PDO::MYSQL_ATTR_SSL_CA` when `pdo_mysql` is enabled. Set `MYSQL_ATTR_SSL_CA` in `.env` only when your database requires a CA certificate. Composer's `config.platform.php` is set to `8.3.6`, so `composer install` resolves Symfony 7.4 packages compatible with PHP 8.3 while keeping Laravel 13.49. GitHub Actions verifies fresh migrations, seed and the full suite on PHP 8.3/8.4 with SQLite, PHP 8.3/8.4 with MySQL 8 and PHP 8.4 with MariaDB 10.11. Migration `2026_01_01_001300`, `001500`, `001600` and `001700` use ordered, idempotent checks. Cycle schema additions, backfill and MySQL foreign keys live in `App\Support\ProductionSchema`; `001600` and `001700` both call it so a partially applied MySQL migration can rerun safely.
 
 ## 5. Backups
 
@@ -124,14 +125,29 @@ Keep backups off the server. Test a restore at least once.
 
 ## 6. Updates
 
+Take a database backup before any update. On a production upgrade, first run the read-only media check and resolve every reported issue:
+
+```bash
+mysqldump -u USER -p DB_NAME | gzip > backup-$(date +%F-%H%M).sql.gz
+tar -czf storage-backup-$(date +%F-%H%M).tar.gz storage/app .env
+php artisan media:privatize --dry-run
+```
+
+Then deploy the new files and run:
+
 ```bash
 composer install --no-dev --optimize-autoloader
 php artisan migrate --force
+php artisan db:seed --force
 php artisan optimize:clear
 php artisan config:cache
 php artisan route:cache
 php artisan view:cache
 ```
+
+If `php artisan migrate --force` fails on MySQL after partial DDL, fix the reported rows/files (do not delete payment, enrollment, attempt or certificate history), then run `php artisan migrate --force` again. Also run `php artisan media:privatize` after deployment to confirm `unresolved=0`. If the deployment fails, restore the backup database and `storage/app` archive, then keep maintenance mode on until the schema and files agree.
+
+Scheduler and cache requirements: add the cron entry in section 4. Use a shared database or file cache store (`CACHE_STORE=database` or `file`) so `withoutOverlapping()` locks work across multiple PHP workers. If you run multiple application servers, point all of them to the same database and shared cache; do not use per-process array cache. Check `php artisan schedule:list` after deployment.
 
 ## 7. Security checklist
 
@@ -150,7 +166,7 @@ php artisan view:cache
 ## 8. Known limitations
 
 - Certificates are HTML pages with print styles. There is no PDF generator. The student or admin uses the browser print dialog to save a PDF.
-- No automated browser tests were run in the build environment. Verify the theme switch, media player, mobile menu, PWA logout/account switch, offline page and CSP in a real browser once on the real host.
+- Browser smoke tests run in GitHub Actions with Playwright Chromium (`.github/workflows/browser.yml`). They cover desktop and mobile layouts, RTL/LTR, OTP login, public pages, placement, student/teacher/admin pages, logout and basic PWA checks. They do not cover every admin form or a full PWA account-switch/offline flow. Check the latest Actions run for the exact result.
 - No real SMS, payment or email flow was tested against live provider accounts. Zarinpal sandbox, Kavenegar and SMTP were not run here. Those flows need real credentials and a sandbox or small live check after setup.
-- MySQL/MariaDB was not installed in the build environment. Run `php artisan migrate --force` and a small concurrency check on a staging copy of the production database before launch; the CI workflow includes a MySQL 8 job, but it has not been observed locally. The final integrity migrations fail loudly and stop deployment when orphan rows or a foreign-key failure exist; resolve the listed rows, then run `php artisan migrate --force` again. Do not delete real data without a backup.
+- MySQL 8 and MariaDB 10.11 are tested in GitHub Actions with fresh migrations, seed and the full PHP test suite. This build environment has no local MySQL/MariaDB server. Before launch, run `php artisan migrate --force` on a staging copy of the production database and check the schema audit with `php artisan tinker --execute="dump(\\App\\Support\\ProductionSchema::audit());"`. Multi-connection concurrency races are protected by database transactions, row locks and unique constraints but are not exercised by a multi-process test. The integrity migrations fail loudly when orphan rows or foreign-key failures exist; resolve the listed rows, then migrate again. Do not delete real data without a backup.
 - The scheduler and queue need cron. Without cron, scheduled tasks do not run.

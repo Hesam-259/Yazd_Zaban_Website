@@ -98,11 +98,18 @@ class ExerciseVocabularyTest extends TestCase
         $this->assertTrue($entry->due_at->lte(now()));
 
         $service->review($entry, true);
+        $entry->refresh();
         $this->assertSame(2, $entry->box);
         $this->assertSame(3, $entry->interval_days);
         $this->assertTrue($entry->due_at->between(now()->addDays(2), now()->addDays(3)->addMinute()));
 
+        // Early replay is ignored; advance to the due time before the next review.
         $service->review($entry, false);
+        $this->assertSame(2, $entry->fresh()->box);
+        $this->travel(3)->days();
+        $entry->refresh();
+        $service->review($entry, false);
+        $entry->refresh();
         $this->assertSame(1, $entry->box);
         $this->assertSame('difficult', $entry->status);
         $this->assertSame(1, $entry->wrong_count);

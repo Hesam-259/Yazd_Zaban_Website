@@ -71,19 +71,26 @@ class PaymentTest extends TestCase
         $this->assertSame(1, $student->enrollments()->where('course_id', $course->id)->count());
     }
 
-    public function test_failed_payment_marks_order_failed_and_does_not_enroll(): void
+    public function test_negative_callback_does_not_poison_order_and_valid_callback_can_still_pay(): void
     {
         $student = User::where('role', 'student')->firstOrFail();
         $course = Course::where('slug', 'c1-advanced')->firstOrFail();
         $this->actingAs($student)->post(route('courses.enroll', $course->slug));
         $order = Order::where('user_id', $student->id)->latest('id')->firstOrFail();
 
-        $callbackUrl = route('payments.callback', ['gateway' => 'test', 'Authority' => $order->authority, 'Status' => 'NOK']);
-        $this->actingAs($student)->get($callbackUrl)->assertRedirect(route('orders.show', $order));
+        $negative = route('payments.callback', ['gateway' => 'test', 'Authority' => $order->authority, 'Status' => 'NOK']);
+        $this->actingAs($student)->get($negative)->assertRedirect(route('orders.show', $order));
 
-        $this->assertSame('failed', $order->fresh()->status);
-        $this->assertSame('failed', Payment::where('order_id', $order->id)->first()->status);
+        // An untrusted non-OK browser status does not fail the order or consume retry budget.
+        $this->assertSame('pending', $order->fresh()->status);
+        $this->assertSame('initiated', Payment::where('order_id', $order->id)->first()->status);
+        $this->assertDatabaseHas('payments', ['order_id' => $order->id, 'verification_attempts' => 0]);
         $this->assertDatabaseMissing('enrollments', ['user_id' => $student->id, 'course_id' => $course->id]);
+
+        $valid = route('payments.callback', ['gateway' => 'test', 'Authority' => $order->authority, 'Status' => 'OK']);
+        $this->actingAs($student)->get($valid)->assertRedirect(route('orders.show', $order));
+        $this->assertSame('paid', $order->fresh()->status);
+        $this->assertDatabaseHas('enrollments', ['user_id' => $student->id, 'course_id' => $course->id, 'status' => 'active']);
     }
 
     public function test_wrong_authority_in_callback_is_rejected(): void

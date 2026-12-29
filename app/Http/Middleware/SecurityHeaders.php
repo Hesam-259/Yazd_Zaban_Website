@@ -58,7 +58,7 @@ class SecurityHeaders
         $privatePath = $request->is(
             'admin/*', 'teacher/*', 'dashboard', 'learn/*', 'exercises*', 'submissions*', 'vocabulary*',
             'bookings*', 'orders*', 'profile*', 'notifications*', 'messages*', 'my/*', 'payments/*',
-            'auth/*', 'logout', 'report', 'newsletter/*', 'certificates/*', 'media/protected/*'
+            'auth/*', 'logout', 'report', 'newsletter/*', 'certificates/*', 'media/protected/*', 'media/attempt/*', 'placement/result'
         );
         $hasSensitiveHeaders = $response->headers->has('Content-Disposition')
             || $response->headers->has('Set-Cookie')

@@ -10,9 +10,9 @@ use App\Models\User;
 class PlacementService
 {
     /** @return array{score:float,max:float,percent:float,level:string} */
-    public function grade(array $answers, ?User $user, ?string $ip = null): array
+    public function grade(array $answers, ?User $user, ?string $ip = null, $questions = null): array
     {
-        $questions = PlacementQuestion::query()->where('is_active', true)->orderBy('position')->orderBy('id')->get();
+        $questions = $questions ?? PlacementQuestion::query()->where('is_active', true)->orderBy('position')->orderBy('id')->get();
         $score = 0.0;
         $max = 0.0;
         $detail = [];
@@ -44,7 +44,8 @@ class PlacementService
             'ip_address' => $ip,
         ]);
 
-        if ($user) {
+        // Only learner accounts receive an account-level CEFR update.
+        if ($user && $user->role === 'student') {
             $user->update(['cefr_level' => $level]);
         }
 

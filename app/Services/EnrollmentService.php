@@ -84,6 +84,8 @@ class EnrollmentService
 
     private function createCycle(Enrollment $enrollment, string $source, ?int $orderId = null): EnrollmentCycle
     {
+        $course = Course::query()->findOrFail($enrollment->course_id);
+
         return EnrollmentCycle::create([
             'enrollment_id' => $enrollment->id,
             'user_id' => $enrollment->user_id,
@@ -92,7 +94,59 @@ class EnrollmentService
             'status' => 'active',
             'started_at' => now(),
             'order_id' => $orderId,
-        ]);
+        ] + $this->snapshotForCourse($course));
+    }
+
+    /** @return array<string, mixed> */
+    public function snapshotForCourse(Course $course): array
+    {
+        $lessons = Lesson::query()->where('course_id', $course->id)->orderBy('id')->get(['id', 'duration_minutes']);
+        $lessonIds = $lessons->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $durations = [];
+        foreach ($lessons as $lesson) {
+            $durations[(string) $lesson->id] = max(0, (int) $lesson->duration_minutes * 60);
+        }
+        $exerciseIds = Exercise::query()->where('course_id', $course->id)->where('is_published', true)->orderBy('id')->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $policy = [
+            'completion_min_watch_percent' => max(1, min(100, (int) $course->completion_min_watch_percent)),
+            'completion_require_exercises' => (bool) $course->completion_require_exercises,
+            'certificate_enabled' => (bool) $course->certificate_enabled,
+            'lesson_durations' => $durations,
+        ];
+        $version = hash('sha256', json_encode([
+            'lessons' => $lessonIds,
+            'exercises' => $exerciseIds,
+            'policy' => $policy,
+        ]));
+
+        return [
+            'curriculum_version' => $version,
+            'required_lesson_ids' => $lessonIds,
+            'required_exercise_ids' => $exerciseIds,
+            'completion_policy' => $policy,
+            'completion_min_watch_percent' => $policy['completion_min_watch_percent'],
+            'completion_require_exercises' => $policy['completion_require_exercises'],
+        ];
+    }
+
+    /** @return int[] */
+    private function cycleLessonIds(EnrollmentCycle $cycle, Course $course): array
+    {
+        if ($cycle->curriculum_version) {
+            return $cycle->requiredLessonIds();
+        }
+
+        return Lesson::query()->where('course_id', $course->id)->pluck('id')->map(fn ($id) => (int) $id)->all();
+    }
+
+    /** @return int[] */
+    private function cycleExerciseIds(EnrollmentCycle $cycle, Course $course): array
+    {
+        if ($cycle->curriculum_version) {
+            return $cycle->requiredExerciseIds();
+        }
+
+        return Exercise::query()->where('course_id', $course->id)->where('is_published', true)->pluck('id')->map(fn ($id) => (int) $id)->all();
     }
 
     /** Revoke access (e.g. after a full refund). History and certificates stay, certificates become revoked. */
@@ -112,6 +166,12 @@ class EnrollmentService
                 if ($enrollment->current_cycle_id) {
                     EnrollmentCycle::query()->whereKey($enrollment->current_cycle_id)->whereNull('ended_at')
                         ->update(['status' => 'revoked', 'ended_at' => now()]);
+                    // Close active attempts in the revoked cycle. History is preserved.
+                    ExerciseAttempt::query()
+                        ->where('user_id', $user->id)
+                        ->where('cycle_id', $enrollment->current_cycle_id)
+                        ->where('status', 'in_progress')
+                        ->update(['status' => 'expired', 'submitted_at' => now()]);
                 }
             }
             $certificates = Certificate::query()
@@ -210,6 +270,7 @@ class EnrollmentService
                 if ($locked->current_cycle_id) {
                     return EnrollmentCycle::query()->whereKey($locked->current_cycle_id)->first();
                 }
+                $course = Course::query()->findOrFail($locked->course_id);
                 $cycle = EnrollmentCycle::create([
                     'enrollment_id' => $locked->id,
                     'user_id' => $locked->user_id,
@@ -218,7 +279,7 @@ class EnrollmentService
                     'status' => $locked->completed_at ? 'completed' : 'active',
                     'started_at' => $locked->cycle_started_at ?? $locked->enrolled_at ?? now(),
                     'completed_at' => $locked->completed_at,
-                ]);
+                ] + $this->snapshotForCourse($course));
                 $locked->update(['current_cycle_id' => $cycle->id]);
 
                 return $cycle;
@@ -231,9 +292,9 @@ class EnrollmentService
     /** @return array{total:int, completed:int, percent:int, cycle_id:?int} */
     public function progressSummary(User $user, Course $course): array
     {
-        $lessonIds = Lesson::query()->where('course_id', $course->id)->pluck('id');
-        $total = $lessonIds->count();
         $cycle = $this->activeCycle($user, $course);
+        $lessonIds = $cycle ? collect($this->cycleLessonIds($cycle, $course)) : Lesson::query()->where('course_id', $course->id)->pluck('id');
+        $total = $lessonIds->count();
         $completed = 0;
         if ($cycle) {
             $completed = LessonProgress::query()
@@ -260,8 +321,11 @@ class EnrollmentService
         if ($summary['total'] === 0 || $summary['completed'] < $summary['total']) {
             return false;
         }
-        if ($course->completion_require_exercises) {
-            $exerciseIds = Exercise::query()->where('course_id', $course->id)->where('is_published', true)->pluck('id');
+        $requireExercises = $cycle->curriculum_version
+            ? (bool) ($cycle->completion_require_exercises ?? ($cycle->completion_policy['completion_require_exercises'] ?? false))
+            : (bool) $course->completion_require_exercises;
+        if ($requireExercises) {
+            $exerciseIds = $this->cycleExerciseIds($cycle, $course);
             foreach ($exerciseIds as $exerciseId) {
                 $best = ExerciseAttempt::query()
                     ->where('exercise_id', $exerciseId)
@@ -314,13 +378,18 @@ class EnrollmentService
                         'status' => 'active',
                         'started_at' => $enrollment->cycle_started_at ?? $enrollment->enrolled_at ?? now(),
                         'completed_at' => $enrollment->completed_at,
-                    ]);
+                    ] + $this->snapshotForCourse($lockedCourse));
                     $enrollment->update(['current_cycle_id' => $cycle->id]);
                 } else {
                     $cycle = EnrollmentCycle::query()->whereKey($enrollment->current_cycle_id)->lockForUpdate()->first();
                 }
             }
             $cycleId = $cycle?->id;
+            $policy = is_array($cycle?->completion_policy) ? $cycle->completion_policy : [];
+            if (isset($policy['lesson_durations'][(string) $lesson->id])) {
+                $durationSeconds = max(0, (int) $policy['lesson_durations'][(string) $lesson->id]);
+            }
+            $thresholdPercent = max(1, min(100, (int) ($cycle?->completion_min_watch_percent ?? $lockedCourse->completion_min_watch_percent)));
 
             $query = LessonProgress::query()
                 ->where('user_id', $user->id)
@@ -374,7 +443,6 @@ class EnrollmentService
                 if ($isMedia) {
                     // Zero-duration media has no reliable watch threshold; it cannot auto-complete.
                     if ($durationSeconds > 0) {
-                        $thresholdPercent = max(1, min(100, (int) $lockedCourse->completion_min_watch_percent));
                         $needed = (int) ceil($durationSeconds * $thresholdPercent / 100);
                         if ($progress->watched_seconds >= $needed) {
                             $progress->completed_at = $now;

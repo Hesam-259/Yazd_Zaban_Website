@@ -59,14 +59,20 @@ class ZarinpalGateway implements PaymentGateway
             throw new PaymentException(__('payment.not_configured'));
         }
         $amount = $this->gatewayAmount($order);
-        $response = Http::timeout(20)->acceptJson()->post($this->baseUrl().'/pg/v4/payment/request.json', [
-            'merchant_id' => $this->merchantId,
-            'amount' => $amount,
-            'currency' => 'IRR',
-            'description' => $order->description,
-            'callback_url' => $this->callbackUrl,
-            'metadata' => ['order_id' => $order->id],
-        ]);
+        try {
+            $response = Http::connectTimeout(5)->timeout(20)->acceptJson()->post($this->baseUrl().'/pg/v4/payment/request.json', [
+                'merchant_id' => $this->merchantId,
+                'amount' => $amount,
+                'currency' => 'IRR',
+                'description' => $order->description,
+                'callback_url' => $this->callbackUrl,
+                'metadata' => ['order_id' => $order->id],
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('zarinpal.init_transport_error', ['order_id' => $order->id, 'error' => get_class($e)]);
+
+            throw new PaymentException(__('payment.init_failed'));
+        }
         $authority = $response->json('data.authority');
         $code = (int) $response->json('data.code');
         if (! $response->successful() || $code !== 100 || ! $authority) {
@@ -95,17 +101,23 @@ class ZarinpalGateway implements PaymentGateway
             return new PaymentResult(false, null, __('payment.not_configured'));
         }
         $authority = (string) ($callback['Authority'] ?? $callback['authority'] ?? '');
-        $status = (string) ($callback['Status'] ?? $callback['status'] ?? '');
         $expected = $expectedAuthority ?? (string) $order->authority;
-        if ($authority === '' || $status !== 'OK' || ! hash_equals($expected, $authority)) {
-            return new PaymentResult(false, null, __('payment.not_verified'), ['callback' => $callback]);
+        // The browser Status field is untrusted input. Always verify the authority with the provider API.
+        if ($authority === '' || ! hash_equals($expected, $authority)) {
+            return new PaymentResult(false, null, __('payment.not_verified'));
         }
         $amount = $this->gatewayAmount($order);
-        $response = Http::timeout(20)->acceptJson()->post($this->baseUrl().'/pg/v4/payment/verify.json', [
-            'merchant_id' => $this->merchantId,
-            'amount' => $amount,
-            'authority' => $authority,
-        ]);
+        try {
+            $response = Http::connectTimeout(5)->timeout(20)->acceptJson()->post($this->baseUrl().'/pg/v4/payment/verify.json', [
+                'merchant_id' => $this->merchantId,
+                'amount' => $amount,
+                'authority' => $authority,
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('zarinpal.verify_transport_error', ['order_id' => $order->id, 'error' => get_class($e)]);
+
+            throw new PaymentException(__('payment.verify_failed'));
+        }
         $code = (int) $response->json('data.code');
         $refId = $response->json('data.ref_id');
         $ok = $response->successful() && in_array($code, [100, 101], true);
@@ -121,6 +133,8 @@ class ZarinpalGateway implements PaymentGateway
         ]);
 
         // Code 101 means the payment was already verified: treat as idempotent success.
-        return new PaymentResult($ok, $ok ? (string) $refId : null, $ok ? null : __('payment.verify_failed'), ['response' => $response->json()]);
+        $safeRaw = ['code' => $code, 'ref_id' => $refId];
+
+        return new PaymentResult($ok, $ok ? (string) $refId : null, $ok ? null : __('payment.verify_failed'), $safeRaw);
     }
 }

@@ -63,7 +63,10 @@ class ProtectedMediaService
                 abort_unless($allowed, 403);
                 $model = $lesson;
 
-                return [$model, (string) $lesson->media_url, $this->mimeForExtension((string) $lesson->media_url), true];
+                // Only an unenrolled free-preview viewer may use a legacy public copy.
+                $allowPublicFallback = $lesson->is_free_preview && ! $hasAccess && $course->isPublished();
+
+                return [$model, (string) $lesson->media_url, $this->mimeForExtension((string) $lesson->media_url), $allowPublicFallback];
 
             case 'exercise':
                 abort_unless($field === 'media_url', 404);
@@ -134,7 +137,7 @@ class ProtectedMediaService
         $storage = Storage::disk($disk);
         $size = (int) $storage->size($safePath);
         $start = 0;
-        $end = max(0, $size - 1);
+        $end = $size > 0 ? $size - 1 : -1;
         $status = 200;
         $rangeHeader = $request?->header('Range');
         if ($rangeHeader) {
@@ -160,7 +163,7 @@ class ProtectedMediaService
 
         $headers = [
             'Content-Type' => $mime,
-            'Content-Length' => (string) ($end - $start + 1),
+            'Content-Length' => (string) max(0, $end - $start + 1),
             'Accept-Ranges' => 'bytes',
             'Content-Disposition' => 'inline; filename="'.addslashes(preg_replace('/[^A-Za-z0-9_.-]/', '_', basename($filename))).'"',
             'Cache-Control' => 'private, no-store, max-age=0',

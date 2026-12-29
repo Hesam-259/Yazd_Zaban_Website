@@ -8,7 +8,7 @@
         <div class="card" style="margin-bottom:.8rem;{{ $notification->read_at ? '' : 'border-color:var(--primary)' }}">
             <div class="row-between">
                 <div><strong>{{ $notification->data['title'] ?? '' }}</strong><div class="small muted">{{ $notification->data['body'] ?? '' }}</div><div class="small muted">{{ locale_date($notification->created_at, 'Y-m-d H:i') }}</div></div>
-                <div class="btn-row">@if(! $notification->read_at)<span class="badge badge-accent">{{ __('Unread') }}</span>@endif<a class="btn btn-sm btn-ghost" href="{{ route('notifications.read', $notification->id) }}">{{ __('View') }}</a></div>
+                <div class="btn-row">@if(! $notification->read_at)<span class="badge badge-accent">{{ __('Unread') }}</span>@endif<form method="POST" action="{{ route('notifications.read', $notification->id) }}">@csrf<button class="btn btn-sm btn-ghost" type="submit">{{ __('View') }}</button></form></div>
             </div>
         </div>
     @empty

@@ -18,10 +18,12 @@
             @if($lesson->objectives)<p class="muted">{{ $lesson->objectives }}</p>@endif
             @php($progressUrl = route('learn.progress', [$course->slug, $lesson->id]))
             @php($durationSeconds = $lesson->duration_minutes * 60)
-            @php($lessonMediaUrl = protected_media_url('lesson', $lesson->id, 'media_url', $lesson->media_url))
+            @php($lessonMediaExternal = $lesson->media_url && preg_match('#^(https?:)?//#i', trim((string) $lesson->media_url)))
+            @php($allowExternalLessonMedia = $lesson->is_free_preview || (int) $course->finalPrice() <= 0)
+            @php($lessonMediaUrl = $lessonMediaExternal ? ($allowExternalLessonMedia ? $lesson->media_url : null) : protected_media_url('lesson', $lesson->id, 'media_url', $lesson->media_url))
             <div data-progress-url="{{ $progressUrl }}" data-lesson-seconds="{{ $durationSeconds }}" data-watched-seconds="{{ (int) ($progress?->watched_seconds ?? 0) }}">
                 @if($lesson->type === 'video')
-                    @if($lesson->media_url)
+                    @if($lessonMediaUrl)
                         <video class="media-frame" controls preload="metadata" playsinline data-start-position="{{ $progress?->last_position_seconds ?? 0 }}" src="{{ $lessonMediaUrl }}">
                             {{ __('Your browser does not support video playback.') }}
                         </video>
@@ -30,15 +32,15 @@
                     @endif
                 @elseif($lesson->type === 'audio')
                     <div class="card" style="margin-bottom:1rem">
-                        @if($lesson->media_url)
+                        @if($lessonMediaUrl)
                             <audio controls preload="metadata" style="width:100%" data-start-position="{{ $progress?->last_position_seconds ?? 0 }}" src="{{ $lessonMediaUrl }}"></audio>
                         @else
                             <div class="empty">{{ __('No audio is attached to this lesson yet.') }}</div>
                         @endif
                     </div>
                 @elseif($lesson->type === 'pdf')
-                    @if($lesson->media_url)
-                        @if(safe_embed_url($lesson->media_url))
+                    @if($lessonMediaUrl)
+                        @if($allowExternalLessonMedia && safe_embed_url($lesson->media_url))
                             <iframe class="media-frame" sandbox="allow-scripts allow-same-origin allow-presentation" referrerpolicy="no-referrer" loading="lazy" style="aspect-ratio:4/3;background:var(--surface-2)" src="{{ safe_embed_url($lesson->media_url) }}" title="{{ $lesson->title }}"></iframe>
                         @else
                             <div class="alert"><a class="btn btn-outline" href="{{ $lessonMediaUrl }}" target="_blank" rel="noopener noreferrer nofollow">{{ __('Open media') }}</a></div>

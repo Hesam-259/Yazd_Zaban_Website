@@ -59,7 +59,9 @@ class VocabularyController extends Controller
         }
         $query = UserVocabulary::query()->where('user_id', $request->user()->id)->where('due_at', '<=', now())->with('word.deck')->orderBy('due_at');
         if ($request->filled('deck')) {
-            $query->whereHas('word', fn ($w) => $w->where('deck_id', $request->integer('deck')));
+            $deck = VocabularyDeck::query()->findOrFail($request->integer('deck'));
+            abort_unless($deck->is_public || $request->user()->isAdmin(), 404);
+            $query->whereHas('word', fn ($w) => $w->where('deck_id', $deck->id));
         }
         $due = $query->limit(20)->get();
 
@@ -76,7 +78,7 @@ class VocabularyController extends Controller
             'result' => ['required', 'in:correct,wrong'],
         ]);
         $entry = UserVocabulary::query()->where('user_id', $request->user()->id)->findOrFail($data['entry_id']);
-        $this->vocabulary->review($entry, $data['result'] === 'correct');
+        $this->vocabulary->review($entry, $data['result'] === 'correct', $request->user());
 
         return back()->with('status', __('Saved.'));
     }

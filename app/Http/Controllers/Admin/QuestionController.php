@@ -137,9 +137,19 @@ class QuestionController extends CrudController
         if ($errors !== []) {
             throw ValidationException::withMessages($errors);
         }
+        $exercise = Exercise::query()->with('course')->find($data['exercise_id'] ?? null);
+        if ($exercise && $exercise->course && (int) $exercise->course->finalPrice() > 0) {
+            foreach (['image_path', 'audio_url'] as $field) {
+                if (! empty($data[$field]) && preg_match('#^(https?:)?//#i', trim((string) $data[$field]))) {
+                    throw ValidationException::withMessages([$field => __('External URLs are public and cannot protect paid question media. Upload it to private storage.')]);
+                }
+            }
+        }
 
         return $data;
     }
+
+    private ?int $moveSourceExerciseId = null;
 
     protected function beforeUpdate(Model $record, array $data): void
     {
@@ -150,12 +160,17 @@ class QuestionController extends CrudController
             if ($sourceHasAttempts || $targetHasAttempts) {
                 throw new \RuntimeException(__('Questions of an exercise with learner attempts cannot be moved to another exercise.'));
             }
+            $this->moveSourceExerciseId = (int) $record->exercise_id;
         }
     }
 
     protected function afterSave(Model $record, bool $created): void
     {
         Exercise::query()->whereKey($record->exercise_id)->increment('content_version');
+        if (! $created && $this->moveSourceExerciseId && $this->moveSourceExerciseId !== (int) $record->exercise_id) {
+            Exercise::query()->whereKey($this->moveSourceExerciseId)->increment('content_version');
+        }
+        $this->moveSourceExerciseId = null;
     }
 
     protected function beforeDelete(Model $record): void

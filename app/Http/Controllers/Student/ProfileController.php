@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Student;
 
 use App\Exceptions\OtpException;
 use App\Http\Controllers\Controller;
+use App\Models\MediaAsset;
+use App\Models\OtpCode;
 use App\Models\User;
 use App\Services\AuditService;
 use App\Services\MediaService;
@@ -11,8 +13,10 @@ use App\Services\OtpService;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
 use RuntimeException;
+use Throwable;
 
 class ProfileController extends Controller
 {
@@ -41,15 +45,42 @@ class ProfileController extends Controller
         ]);
         unset($data['avatar']);
         $data['notification_preferences'] = ['email' => (bool) ($request->input('notify_email') ?? false)];
+        $oldAvatar = $user->avatar_path;
+        $newAsset = null;
         if ($request->hasFile('avatar')) {
             try {
-                $asset = $media->store($request->file('avatar'), $user, ['image'], 'public', $user->name);
-                $data['avatar_path'] = $asset->path;
+                $newAsset = $media->store($request->file('avatar'), $user, ['image'], 'public', $user->name);
+                $data['avatar_path'] = $newAsset->path;
             } catch (RuntimeException $e) {
                 return back()->withErrors(['avatar' => $e->getMessage()]);
             }
         }
-        $user->update($data);
+        try {
+            $user->update($data);
+        } catch (Throwable $e) {
+            // The database update failed: remove the new orphan file and keep the old avatar valid.
+            if ($newAsset) {
+                try {
+                    $media->delete($newAsset);
+                } catch (Throwable) {
+                }
+            }
+
+            return back()->withInput()->withErrors(['profile' => __('Could not save the profile.')]);
+        }
+        // Delete the replaced avatar only after the update succeeded and no record still uses it.
+        if ($newAsset && $oldAvatar && $oldAvatar !== $newAsset->path) {
+            $oldAsset = MediaAsset::query()->where('path', $oldAvatar)->first();
+            if ($oldAsset) {
+                try {
+                    $media->delete($oldAsset);
+                } catch (Throwable) {
+                    // Shared or referenced files stay in place.
+                }
+            } elseif (! User::query()->where('id', '!=', $user->id)->where('avatar_path', $oldAvatar)->exists()) {
+                Storage::disk('public')->delete($oldAvatar);
+            }
+        }
         $request->session()->put('locale', $data['locale']);
         $request->session()->put('theme', $data['theme']);
 
@@ -73,7 +104,15 @@ class ProfileController extends Controller
             $otp->send($phone, 'change_phone', $request->ip());
         } catch (OtpException $e) {
             return back()->withErrors(['phone' => $e->getMessage()]);
-        } catch (\Throwable) {
+        } catch (Throwable) {
+            $persisted = OtpCode::query()->where('phone', $phone)->where('purpose', 'change_phone')->latest('id')->first();
+            if ($persisted && ! $persisted->consumed_at && ! $persisted->expires_at->isPast()
+                && in_array($persisted->delivery_status, ['pending', 'failed', 'sending'], true)) {
+                $request->session()->put('profile_phone_new', $phone);
+
+                return back()->with('status', __('One-time code requested. SMS delivery is pending and will be retried.'));
+            }
+
             return back()->withErrors(['phone' => __('auth.sms_failed')]);
         }
         $request->session()->put('profile_phone_new', $phone);

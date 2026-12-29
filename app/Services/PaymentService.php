@@ -17,6 +17,7 @@ use App\Models\Refund;
 use App\Models\User;
 use App\Services\Payment\CallbackResult;
 use App\Services\Payment\PaymentManager;
+use App\Services\Payment\PaymentResult;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -255,13 +256,14 @@ class PaymentService
 
             $this->expireStaleAttempts($locked);
 
-            // A verifying attempt stays active: it may already be paid. Recovery handles it.
+            // Active and unresolved reconciliation attempts block new charges. An admin
+            // must explicitly resolve an unresolved attempt before another payment starts.
             $active = Payment::query()
                 ->where('order_id', $locked->id)
-                ->whereIn('status', ['initializing', 'initiated', 'verifying'])
+                ->whereIn('status', ['initializing', 'initiated', 'verifying', 'reconciliation_required'])
                 ->exists();
             if ($active) {
-                throw new PaymentException(__('A payment for this order is already in progress.'));
+                throw new PaymentException(__('A payment for this order is already in progress or needs review.'));
             }
 
             $payment = Payment::create([
@@ -434,8 +436,12 @@ class PaymentService
 
         $lease = max(30, (int) config('yazd.payment.verification_lease_seconds', 120));
         $maxAttempts = max(1, (int) config('yazd.payment.verification_max_attempts', 5));
+        $callbackStatus = (string) ($callback['Status'] ?? $callback['status'] ?? '');
+        $negativeCallback = array_key_exists('Status', $callback) || array_key_exists('status', $callback)
+            ? strtoupper($callbackStatus) !== 'OK'
+            : false;
 
-        $claim = DB::transaction(function () use ($payment, $gatewayName, $authority, $callback, $lease, $maxAttempts) {
+        $claim = DB::transaction(function () use ($payment, $gatewayName, $authority, $callback, $lease, $maxAttempts, $negativeCallback) {
             [$order] = $this->lockOrderContext($payment->order_id);
             $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
 
@@ -451,6 +457,38 @@ class PaymentService
             }
 
             $now = now();
+            $token = (int) $locked->verification_lease_token + 1;
+
+            if ($negativeCallback) {
+                // An untrusted non-OK browser status must never poison a paid attempt or consume
+                // retry budget. Claim briefly, verify with the provider, and revert on failure.
+                if ($locked->status === 'verifying') {
+                    if (($locked->verification_lease_expires_at && $locked->verification_lease_expires_at->isFuture())
+                        || ($locked->verification_next_attempt_at && $locked->verification_next_attempt_at->isFuture())) {
+                        return ['busy' => true, 'order' => $order, 'payment' => $locked];
+                    }
+                    $previous = $locked->payload['previous_status'] ?? 'initiated';
+                } else {
+                    $previous = $locked->status;
+                }
+                $payload = array_merge($locked->payload ?? [], [
+                    'verification_callback' => $callback,
+                    'negative_callback' => true,
+                    'previous_status' => $previous,
+                    'last_negative_callback' => ['callback' => $callback, 'received_at' => $now->toIso8601String()],
+                ]);
+                $locked->update([
+                    'status' => 'verifying',
+                    'payload' => $payload,
+                    'verification_started_at' => $now,
+                    'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
+                    'verification_next_attempt_at' => null,
+                    'verification_lease_token' => $token,
+                ]);
+
+                return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'previous' => $previous, 'token' => $token, 'negative' => true];
+            }
+
             if ($locked->status === 'verifying') {
                 if (($locked->verification_lease_expires_at && $locked->verification_lease_expires_at->isFuture())
                     || ($locked->verification_next_attempt_at && $locked->verification_next_attempt_at->isFuture())) {
@@ -468,20 +506,21 @@ class PaymentService
                     return ['exhausted' => true, 'order' => $order->refresh(), 'payment' => $locked->refresh()];
                 }
                 $previous = $locked->payload['previous_status'] ?? 'verifying';
-                $payload = array_merge($locked->payload ?? [], ['verification_callback' => $callback, 'previous_status' => $previous]);
+                $payload = array_merge($locked->payload ?? [], ['verification_callback' => $callback, 'previous_status' => $previous, 'negative_callback' => false]);
                 $locked->update([
                     'payload' => $payload,
                     'verification_attempts' => (int) $locked->verification_attempts + 1,
                     'verification_started_at' => $now,
                     'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
                     'verification_next_attempt_at' => null,
+                    'verification_lease_token' => $token,
                 ]);
 
-                return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'previous' => $previous];
+                return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'previous' => $previous, 'token' => $token, 'negative' => false];
             }
 
             $previous = $locked->status;
-            $payload = array_merge($locked->payload ?? [], ['verification_callback' => $callback, 'previous_status' => $previous]);
+            $payload = array_merge($locked->payload ?? [], ['verification_callback' => $callback, 'previous_status' => $previous, 'negative_callback' => false]);
             $locked->update([
                 'status' => 'verifying',
                 'payload' => $payload,
@@ -489,9 +528,10 @@ class PaymentService
                 'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
                 'verification_next_attempt_at' => null,
                 'verification_attempts' => (int) $locked->verification_attempts + 1,
+                'verification_lease_token' => $token,
             ]);
 
-            return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'previous' => $previous];
+            return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'previous' => $previous, 'token' => $token, 'negative' => false];
         });
 
         if (! empty($claim['done'])) {
@@ -510,7 +550,7 @@ class PaymentService
             return new CallbackResult($claim['order'], $claim['payment'], 'reconciliation');
         }
 
-        $outcome = $this->verifyAndFinalize($gateway, $gatewayName, $claim['payment'], $claim['order'], $callback, $authority);
+        $outcome = $this->verifyAndFinalize($gateway, $gatewayName, $claim['payment'], $claim['order'], $callback, $authority, (int) $claim['token'], (bool) ($claim['negative'] ?? false));
         if (! empty($outcome['promote'])) {
             $order = Order::query()->find($outcome['order']->id);
             if ($order) {
@@ -586,15 +626,18 @@ class PaymentService
                 if (! is_array($callback)) {
                     $callback = ['Authority' => (string) $locked->authority, 'Status' => 'OK'];
                 }
+                $negative = (bool) ($locked->payload['negative_callback'] ?? false);
+                $token = (int) $locked->verification_lease_token + 1;
                 $locked->update([
-                    'verification_attempts' => (int) $locked->verification_attempts + 1,
+                    'verification_attempts' => $negative ? (int) $locked->verification_attempts : (int) $locked->verification_attempts + 1,
                     'verification_started_at' => $now,
                     'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
                     'verification_next_attempt_at' => null,
+                    'verification_lease_token' => $token,
                     'payload' => array_merge($locked->payload ?? [], ['verification_callback' => $callback]),
                 ]);
 
-                return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'callback' => $callback];
+                return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'callback' => $callback, 'token' => $token, 'negative' => $negative];
             });
 
             if (! $claim) {
@@ -614,17 +657,17 @@ class PaymentService
             try {
                 $gateway = $this->gateways->gateway($claim['payment']->gateway);
             } catch (Throwable $e) {
-                Log::error('payment.recovery_gateway_error', ['payment_id' => $claim['payment']->id, 'error' => $e->getMessage()]);
-                $this->deferRetry($claim['payment']->id, 'gateway_error');
+                Log::error('payment.recovery_gateway_error', ['payment_id' => $claim['payment']->id, 'error' => get_class($e)]);
+                $this->deferRetry($claim['payment']->id, 'gateway_error', (int) $claim['token']);
 
                 continue;
             }
 
             $processed++;
             try {
-                $outcome = $this->verifyAndFinalize($gateway, $claim['payment']->gateway, $claim['payment'], $claim['order'], $claim['callback'], (string) $claim['payment']->authority);
+                $outcome = $this->verifyAndFinalize($gateway, $claim['payment']->gateway, $claim['payment'], $claim['order'], $claim['callback'], (string) $claim['payment']->authority, (int) $claim['token'], (bool) ($claim['negative'] ?? false));
             } catch (Throwable $e) {
-                Log::warning('payment.recovery_verify_failed', ['payment_id' => $claim['payment']->id, 'error' => $e->getMessage()]);
+                Log::warning('payment.recovery_verify_failed', ['payment_id' => $claim['payment']->id, 'error' => get_class($e)]);
 
                 continue;
             }
@@ -649,20 +692,20 @@ class PaymentService
         return $processed;
     }
 
-    private function deferRetry(int $paymentId, string $reason): void
+    private function deferRetry(int $paymentId, string $reason, int $leaseToken): void
     {
-        DB::transaction(function () use ($paymentId, $reason) {
+        DB::transaction(function () use ($paymentId, $reason, $leaseToken) {
             $snapshot = Payment::query()->find($paymentId);
             if (! $snapshot) {
                 return;
             }
             [$order] = $this->lockOrderContext($snapshot->order_id);
             $locked = Payment::query()->lockForUpdate()->find($paymentId);
-            if (! $locked || $locked->status !== 'verifying') {
+            if (! $locked || $locked->status !== 'verifying' || (int) $locked->verification_lease_token !== $leaseToken) {
                 return;
             }
             $delay = max(5, (int) config('yazd.payment.verification_retry_delay_seconds', 30));
-            $payload = ($locked->payload ?? []) + ['verify_error' => $reason];
+            $payload = array_merge($locked->payload ?? [], ['verify_error' => $reason]);
             $locked->update([
                 'payload' => $payload,
                 'verification_lease_expires_at' => now(),
@@ -672,18 +715,27 @@ class PaymentService
     }
 
     /** Verify with the provider outside locks, then finalize inside one ordered transaction. */
-    private function verifyAndFinalize($gateway, string $gatewayName, Payment $claimed, Order $claimedOrder, array $callback, string $authority): array
+    private function verifyAndFinalize($gateway, string $gatewayName, Payment $claimed, Order $claimedOrder, array $callback, string $authority, int $leaseToken, bool $negativeCallback = false, array $audit = [], ?PaymentResult $verifiedResult = null): array
     {
-        try {
-            $result = $gateway->verify($claimedOrder, $callback, $authority);
-        } catch (Throwable $e) {
-            $this->deferRetry($claimed->id, $e->getMessage());
-            throw new PaymentException(__('payment.verify_failed'));
+        if ($verifiedResult) {
+            $result = $verifiedResult;
+        } else {
+            try {
+                $result = $gateway->verify($claimedOrder, $callback, $authority);
+            } catch (Throwable $e) {
+                $this->deferRetry($claimed->id, 'gateway_request_failed', $leaseToken);
+                throw new PaymentException(__('payment.verify_failed'));
+            }
         }
 
-        return DB::transaction(function () use ($claimed, $result, $callback) {
+        return DB::transaction(function () use ($claimed, $result, $callback, $leaseToken, $negativeCallback, $audit) {
             [$order] = $this->lockOrderContext($claimed->order_id);
             $payment = Payment::query()->lockForUpdate()->findOrFail($claimed->id);
+
+            // A stale worker cannot overwrite the result of a newer verification lease.
+            if ((int) $payment->verification_lease_token !== $leaseToken) {
+                return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => false, 'notify_admin' => false, 'state' => 'stale'];
+            }
 
             if ($payment->status === 'verified' || ($payment->status === 'reconciliation_required' && $payment->verified_at)) {
                 return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => false, 'notify_admin' => false, 'state' => 'done'];
@@ -693,9 +745,27 @@ class PaymentService
                 if ($payment->status !== 'verifying') {
                     return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => false, 'notify_admin' => false, 'state' => 'noop'];
                 }
+                if ($negativeCallback) {
+                    $previous = (string) ($payment->payload['previous_status'] ?? 'initiated');
+                    if (! in_array($previous, ['initializing', 'initiated', 'failed', 'cancelled', 'expired', 'reconciliation_required'], true)) {
+                        $previous = 'initiated';
+                    }
+                    $payload = array_merge($payment->payload ?? [], [
+                        'negative_check_result' => 'not_verified',
+                        'negative_checked_at' => now()->toIso8601String(),
+                    ] + $audit);
+                    $payment->update([
+                        'status' => $previous,
+                        'payload' => $payload,
+                        'verification_lease_expires_at' => null,
+                        'verification_next_attempt_at' => null,
+                    ]);
+
+                    return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => false, 'notify_admin' => false, 'state' => 'pending'];
+                }
                 $payment->update([
                     'status' => 'failed',
-                    'payload' => ['result' => $result->raw ?: ['callback' => $callback]],
+                    'payload' => ['result' => $result->raw ?: ['callback' => $callback]] + $audit,
                     'verification_lease_expires_at' => null,
                     'verification_next_attempt_at' => null,
                 ]);
@@ -703,7 +773,7 @@ class PaymentService
                 $otherActive = Payment::query()
                     ->where('order_id', $order->id)
                     ->where('id', '!=', $payment->id)
-                    ->whereIn('status', ['initializing', 'initiated', 'verifying'])
+                    ->whereIn('status', ['initializing', 'initiated', 'verifying', 'reconciliation_required'])
                     ->exists();
 
                 $promote = false;
@@ -723,7 +793,7 @@ class PaymentService
                     'status' => 'reconciliation_required',
                     'reference_id' => $result->reference,
                     'verified_at' => now(),
-                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => 'state_changed_during_verification', 'previous_status' => $previous],
+                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => 'state_changed_during_verification', 'previous_status' => $previous] + $audit,
                     'verification_lease_expires_at' => null,
                     'verification_next_attempt_at' => null,
                 ]);
@@ -745,7 +815,7 @@ class PaymentService
                     'status' => 'reconciliation_required',
                     'reference_id' => $result->reference,
                     'verified_at' => now(),
-                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => $eligibility['reason'], 'late_callback' => true],
+                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => $eligibility['reason'], 'late_callback' => true] + $audit,
                     'verification_lease_expires_at' => null,
                     'verification_next_attempt_at' => null,
                 ]);
@@ -755,11 +825,11 @@ class PaymentService
             }
 
             try {
-                DB::transaction(function () use ($payment, $order, $result, $callback) {
+                DB::transaction(function () use ($payment, $order, $result, $callback, $audit) {
                     $payment->update([
                         'status' => 'verified',
                         'reference_id' => $result->reference,
-                        'payload' => ['result' => $result->raw, 'callback' => $callback],
+                        'payload' => ['result' => $result->raw, 'callback' => $callback] + $audit,
                         'verified_at' => now(),
                         'verification_lease_expires_at' => null,
                         'verification_next_attempt_at' => null,
@@ -777,7 +847,7 @@ class PaymentService
                     'status' => 'reconciliation_required',
                     'reference_id' => $result->reference,
                     'verified_at' => now(),
-                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => 'activation_failed', 'error' => $e->getMessage()],
+                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => 'activation_failed', 'error' => get_class($e)] + $audit,
                     'verification_lease_expires_at' => null,
                     'verification_next_attempt_at' => null,
                 ]);
@@ -790,6 +860,138 @@ class PaymentService
                 return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => true, 'notify_admin' => true, 'reason' => 'activation_failed', 'state' => 'reconciliation'];
             }
         });
+    }
+
+    /**
+     * Explicit administrator resolution for an unresolved reconciliation payment.
+     * "verify" always asks the provider API; it never trusts a browser callback.
+     * "release" only marks an unverified attempt failed with a recorded reason.
+     */
+    public function resolveReconciliation(Payment $payment, User $admin, string $decision, string $reason): Payment
+    {
+        if (! $admin->isAdmin()) {
+            throw new PaymentException(__('Only an administrator can resolve a payment reconciliation.'));
+        }
+        $reason = trim($reason);
+        if ($reason === '') {
+            throw new PaymentException(__('A reason is required.'));
+        }
+        if (! in_array($decision, ['verify', 'release'], true)) {
+            throw new PaymentException(__('Invalid reconciliation decision.'));
+        }
+        $snapshot = Payment::query()->findOrFail($payment->id);
+        if ($snapshot->status !== 'reconciliation_required') {
+            throw new PaymentException(__('This payment is not waiting for reconciliation.'));
+        }
+        $order = Order::query()->findOrFail($snapshot->order_id);
+        $audit = [
+            'admin_id' => $admin->id,
+            'decision' => $decision,
+            'reason' => mb_substr($reason, 0, 1000),
+            'resolved_at' => now()->toIso8601String(),
+        ];
+
+        if ($decision === 'release') {
+            if ($snapshot->verified_at) {
+                throw new PaymentException(__('A payment confirmed by the gateway cannot be released. Review or refund it instead.'));
+            }
+            DB::transaction(function () use ($snapshot, $audit) {
+                [$order] = $this->lockOrderContext($snapshot->order_id);
+                $locked = Payment::query()->lockForUpdate()->findOrFail($snapshot->id);
+                if ($locked->status !== 'reconciliation_required') {
+                    throw new PaymentException(__('This payment is not waiting for reconciliation.'));
+                }
+                if ($locked->verified_at) {
+                    throw new PaymentException(__('A payment confirmed by the gateway cannot be released.'));
+                }
+                $locked->update([
+                    'status' => 'failed',
+                    'payload' => array_merge($locked->payload ?? [], ['reconciliation_resolution' => $audit]),
+                    'verification_lease_expires_at' => null,
+                    'verification_next_attempt_at' => null,
+                ]);
+                AuditService::log('payment.reconcile_release', $locked, $audit);
+            });
+
+            return $snapshot->refresh();
+        }
+
+        $gateway = $this->gateways->gateway($snapshot->gateway);
+        $callback = $snapshot->payload['verification_callback'] ?? ['Authority' => (string) $snapshot->authority, 'Status' => 'OK'];
+        if (! is_array($callback)) {
+            $callback = ['Authority' => (string) $snapshot->authority, 'Status' => 'OK'];
+        }
+        $callback['Authority'] = (string) $snapshot->authority;
+        try {
+            $result = $gateway->verify($order, $callback, (string) $snapshot->authority);
+        } catch (Throwable $e) {
+            DB::transaction(function () use ($snapshot, $audit) {
+                [$order] = $this->lockOrderContext($snapshot->order_id);
+                $locked = Payment::query()->lockForUpdate()->findOrFail($snapshot->id);
+                if ($locked->status === 'reconciliation_required') {
+                    $locked->update(['payload' => array_merge($locked->payload ?? [], ['reconciliation_review' => $audit + ['result' => 'gateway_error']])]);
+                }
+                AuditService::log('payment.reconcile_review', $locked, $audit + ['result' => 'gateway_error']);
+            });
+            throw new PaymentException(__('payment.verify_failed'));
+        }
+        if (! $result->success) {
+            DB::transaction(function () use ($snapshot, $audit) {
+                [$order] = $this->lockOrderContext($snapshot->order_id);
+                $locked = Payment::query()->lockForUpdate()->findOrFail($snapshot->id);
+                if ($locked->status === 'reconciliation_required') {
+                    $locked->update(['payload' => array_merge($locked->payload ?? [], ['reconciliation_review' => $audit + ['result' => 'not_verified']])]);
+                }
+                AuditService::log('payment.reconcile_review', $locked, $audit + ['result' => 'not_verified']);
+            });
+            throw new PaymentException(__('The gateway did not confirm this payment.'));
+        }
+
+        $lease = max(30, (int) config('yazd.payment.verification_lease_seconds', 120));
+        $token = DB::transaction(function () use ($snapshot, $lease) {
+            [$order] = $this->lockOrderContext($snapshot->order_id);
+            $locked = Payment::query()->lockForUpdate()->findOrFail($snapshot->id);
+            if ($locked->status === 'verified' || ($locked->status === 'reconciliation_required' && $locked->verified_at)) {
+                return null;
+            }
+            if ($locked->status !== 'reconciliation_required') {
+                throw new PaymentException(__('This payment is not waiting for reconciliation.'));
+            }
+            $token = (int) $locked->verification_lease_token + 1;
+            $locked->update([
+                'status' => 'verifying',
+                'verification_started_at' => now(),
+                'verification_lease_expires_at' => now()->addSeconds($lease),
+                'verification_next_attempt_at' => null,
+                'verification_lease_token' => $token,
+            ]);
+
+            return $token;
+        });
+        if (! $token) {
+            return $snapshot->refresh();
+        }
+
+        $outcome = $this->verifyAndFinalize($gateway, $snapshot->gateway, $snapshot, $order, $callback, (string) $snapshot->authority, (int) $token, false, ['admin_reconciliation' => $audit], $result);
+        AuditService::log('payment.reconcile_verify', Payment::query()->findOrFail($snapshot->id), $audit + ['state' => $outcome['state'] ?? 'finalized']);
+        if (! empty($outcome['promote'])) {
+            $fresh = Order::query()->find($outcome['order']->id);
+            if ($fresh) {
+                $this->bookings->promoteWaitlistForOrder($fresh);
+            }
+        }
+        if (! empty($outcome['notify_user'])) {
+            app(NotificationService::class)->send($outcome['order']->user, __('notifications.payment_success_title'), __('notifications.payment_success_body', ['order' => $outcome['order']->id]), route('dashboard'));
+        }
+        if (! empty($outcome['notify_admin'])) {
+            $this->notifyAdmins(
+                __('Payment needs review'),
+                __('A verified payment for order :order needs manual review (:reason). Do not deliver the item until it is checked.', ['order' => $outcome['order']->id, 'reason' => $outcome['reason'] ?? '']),
+                route('admin.orders.show', $outcome['order']),
+            );
+        }
+
+        return Payment::query()->findOrFail($snapshot->id);
     }
 
     public function cancelOrder(Order $order, string $reason = 'cancelled'): Order

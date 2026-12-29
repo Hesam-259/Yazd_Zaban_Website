@@ -10,9 +10,9 @@ use Throwable;
 class ProtectedFilePrivatizer
 {
     /**
-     * Copy protected public files to private storage, verify SHA-256, remove the public
-     * copy only after a verified match, and update database paths that used /storage/.
-     * Dry-run reports without changing files or rows. Unresolved references block success.
+     * Copy protected public files to private storage in bounded chunks, verify SHA-256,
+     * remove the public copy only after a verified match, and update database paths and
+     * media library metadata. Dry-run reports without changing files or rows.
      *
      * @return array{copied:int,removed_public:int,existing:int,missing:int,failed:int,conflict:int,skipped:int,external:int,unresolved:int,dry_run:bool,issues:array<int,array<string,mixed>>}
      */
@@ -26,51 +26,25 @@ class ProtectedFilePrivatizer
             'unresolved' => 0, 'dry_run' => $dryRun, 'issues' => [],
         ];
 
-        $targets = [];
-        $push = function (string $table, string $field, $id, $path) use (&$targets) {
-            if ($path !== null && $path !== '') {
-                $targets[] = ['table' => $table, 'field' => $field, 'id' => (int) $id, 'path' => (string) $path];
-            }
-        };
-
-        DB::table('resources')->where('is_free', false)->orderBy('id')->get(['id', 'file_path', 'media_url'])
-            ->each(function ($r) use ($push) {
-                $push('resources', 'file_path', $r->id, $r->file_path);
-                $push('resources', 'media_url', $r->id, $r->media_url);
-            });
-        DB::table('lessons')->orderBy('id')->get(['id', 'attachment_path', 'media_url', 'downloadable', 'is_free_preview'])
-            ->each(function ($l) use ($push) {
-                if ($l->downloadable && ! $l->is_free_preview) {
-                    $push('lessons', 'attachment_path', $l->id, $l->attachment_path);
-                }
-                if (! $l->is_free_preview) {
-                    $push('lessons', 'media_url', $l->id, $l->media_url);
-                }
-            });
-        DB::table('exercises')->orderBy('id')->get(['id', 'media_url'])
-            ->each(fn ($e) => $push('exercises', 'media_url', $e->id, $e->media_url));
-        DB::table('questions')->orderBy('id')->get(['id', 'image_path', 'audio_url'])
-            ->each(function ($q) use ($push) {
-                $push('questions', 'image_path', $q->id, $q->image_path);
-                $push('questions', 'audio_url', $q->id, $q->audio_url);
-            });
-        DB::table('submissions')->whereNotNull('audio_path')->orderBy('id')->get(['id', 'audio_path'])
-            ->each(fn ($s) => $push('submissions', 'audio_path', $s->id, $s->audio_path));
-
         $issue = function (array $target, string $status, ?string $message = null) use (&$report, $dryRun) {
-            $report['issues'][] = $target + ['status' => $status, 'message' => $message, 'dry_run' => $dryRun];
+            if (count($report['issues']) < 200) {
+                $report['issues'][] = $target + ['status' => $status, 'message' => $message, 'dry_run' => $dryRun];
+            }
             if ($status !== 'external') {
                 $report['unresolved']++;
             }
             Log::warning('media.privatize_issue', $target + ['status' => $status]);
         };
 
-        foreach ($targets as $target) {
-            $raw = trim($target['path']);
+        $process = function (array $target) use (&$report, $public, $local, $dryRun, $issue) {
+            $raw = trim((string) $target['path']);
+            if ($raw === '') {
+                return;
+            }
             if (preg_match('#^(https?:)?//#i', $raw) || str_starts_with($raw, 'data:')) {
                 $report['external']++;
 
-                continue;
+                return;
             }
             $path = ltrim($raw, '/');
             if (str_starts_with($path, 'storage/')) {
@@ -81,7 +55,7 @@ class ProtectedFilePrivatizer
                 $report['skipped']++;
                 $issue($target, 'malformed_path');
 
-                continue;
+                return;
             }
 
             try {
@@ -92,28 +66,32 @@ class ProtectedFilePrivatizer
                 if (! $publicExists) {
                     if ($localExists) {
                         $report['existing']++;
-                        if ($dbNeedsUpdate && ! $dryRun) {
-                            $this->updatePath($target, $path);
+                        if (! $dryRun) {
+                            if ($dbNeedsUpdate) {
+                                $this->updatePath($target, $path);
+                            }
+                            $this->updateMediaAsset($path);
                         }
                     } else {
                         $report['missing']++;
                         $issue($target + ['normalized' => $path], 'missing');
                     }
 
-                    continue;
+                    return;
                 }
 
                 if ($localExists) {
                     if ($this->sameHash($public, $local, $path)) {
                         $report['existing']++;
                         if ($dryRun) {
-                            continue;
+                            return;
                         }
                         if ($public->delete($path)) {
                             $report['removed_public']++;
                             if ($dbNeedsUpdate) {
                                 $this->updatePath($target, $path);
                             }
+                            $this->updateMediaAsset($path);
                         } else {
                             $report['failed']++;
                             $issue($target + ['normalized' => $path], 'delete_failed');
@@ -123,13 +101,13 @@ class ProtectedFilePrivatizer
                         $issue($target + ['normalized' => $path], 'hash_conflict');
                     }
 
-                    continue;
+                    return;
                 }
 
                 if ($dryRun) {
                     $report['copied']++;
 
-                    continue;
+                    return;
                 }
 
                 $dirname = dirname($path);
@@ -141,7 +119,7 @@ class ProtectedFilePrivatizer
                     $report['failed']++;
                     $issue($target + ['normalized' => $path], 'read_failed');
 
-                    continue;
+                    return;
                 }
                 $local->writeStream($path, $stream);
                 if (is_resource($stream)) {
@@ -152,13 +130,14 @@ class ProtectedFilePrivatizer
                     $report['failed']++;
                     $issue($target + ['normalized' => $path], 'verify_failed');
 
-                    continue;
+                    return;
                 }
 
                 $report['copied']++;
                 if ($dbNeedsUpdate) {
                     $this->updatePath($target, $path);
                 }
+                $this->updateMediaAsset($path);
                 if ($public->delete($path)) {
                     $report['removed_public']++;
                 } else {
@@ -169,9 +148,58 @@ class ProtectedFilePrivatizer
                 $report['failed']++;
                 $issue($target, 'exception', $e->getMessage());
             }
-        }
+        };
 
-        $report['issues'] = array_slice($report['issues'], 0, 200);
+        DB::table('resources')->where('is_free', false)->orderBy('id')->select(['id', 'file_path', 'media_url'])
+            ->chunkById(200, function ($rows) use ($process) {
+                foreach ($rows as $r) {
+                    if ($r->file_path !== null && $r->file_path !== '') {
+                        $process(['table' => 'resources', 'field' => 'file_path', 'id' => (int) $r->id, 'path' => (string) $r->file_path]);
+                    }
+                    if ($r->media_url !== null && $r->media_url !== '') {
+                        $process(['table' => 'resources', 'field' => 'media_url', 'id' => (int) $r->id, 'path' => (string) $r->media_url]);
+                    }
+                }
+            });
+        DB::table('lessons')->orderBy('id')->select(['id', 'attachment_path', 'media_url', 'downloadable', 'is_free_preview'])
+            ->chunkById(200, function ($rows) use ($process) {
+                foreach ($rows as $l) {
+                    if ($l->downloadable && ! $l->is_free_preview && $l->attachment_path !== null && $l->attachment_path !== '') {
+                        $process(['table' => 'lessons', 'field' => 'attachment_path', 'id' => (int) $l->id, 'path' => (string) $l->attachment_path]);
+                    }
+                    if (! $l->is_free_preview && $l->media_url !== null && $l->media_url !== '') {
+                        $process(['table' => 'lessons', 'field' => 'media_url', 'id' => (int) $l->id, 'path' => (string) $l->media_url]);
+                    }
+                }
+            });
+        DB::table('exercises')->orderBy('id')->select(['id', 'media_url'])
+            ->chunkById(200, function ($rows) use ($process) {
+                foreach ($rows as $e) {
+                    if ($e->media_url !== null && $e->media_url !== '') {
+                        $process(['table' => 'exercises', 'field' => 'media_url', 'id' => (int) $e->id, 'path' => (string) $e->media_url]);
+                    }
+                }
+            });
+        DB::table('questions')->orderBy('id')->select(['id', 'image_path', 'audio_url'])
+            ->chunkById(200, function ($rows) use ($process) {
+                foreach ($rows as $q) {
+                    if ($q->image_path !== null && $q->image_path !== '') {
+                        $process(['table' => 'questions', 'field' => 'image_path', 'id' => (int) $q->id, 'path' => (string) $q->image_path]);
+                    }
+                    if ($q->audio_url !== null && $q->audio_url !== '') {
+                        $process(['table' => 'questions', 'field' => 'audio_url', 'id' => (int) $q->id, 'path' => (string) $q->audio_url]);
+                    }
+                }
+            });
+        DB::table('submissions')->whereNotNull('audio_path')->orderBy('id')->select(['id', 'audio_path'])
+            ->chunkById(200, function ($rows) use ($process) {
+                foreach ($rows as $s) {
+                    if ($s->audio_path !== null && $s->audio_path !== '') {
+                        $process(['table' => 'submissions', 'field' => 'audio_path', 'id' => (int) $s->id, 'path' => (string) $s->audio_path]);
+                    }
+                }
+            });
+
         Log::info('media.privatize_report', array_diff_key($report, ['issues' => true]));
 
         return $report;
@@ -185,6 +213,11 @@ class ProtectedFilePrivatizer
             return;
         }
         DB::table($target['table'])->where('id', $target['id'])->update([$target['field'] => $path]);
+    }
+
+    private function updateMediaAsset(string $path): void
+    {
+        DB::table('media_assets')->where('disk', 'public')->where('path', $path)->update(['disk' => 'local', 'updated_at' => now()]);
     }
 
     private function sameHash($public, $local, string $path): bool

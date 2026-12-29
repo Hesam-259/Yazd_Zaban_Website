@@ -503,15 +503,18 @@ class ProductionAuditTest extends TestCase
         $this->assertSame(1, $index->viewData('conversations')->count());
         $this->assertSame(35, $index->viewData('conversations')->first()->unread_count);
 
+        // Opening a conversation defaults to the newest page (page 2, messages 31-35).
         $show = $this->actingAs($this->teacher)->get(route('messages.show', $conversation));
         $show->assertOk();
-        $this->assertSame(30, $show->viewData('messages')->count());
+        $this->assertSame(5, $show->viewData('messages')->count());
         $this->assertSame(35, $show->viewData('messages')->total());
         $this->assertTrue($show->viewData('messages')->hasPages());
-        // Page one marks only the 30 messages on that page; page two stays unread.
-        $this->assertSame(5, Message::where('conversation_id', $conversation->id)->whereNull('read_at')->count());
-        $pageTwo = $this->actingAs($this->teacher)->get(route('messages.show', ['conversation' => $conversation, 'page' => 2]));
-        $pageTwo->assertOk();
+        $this->assertSame(2, $show->viewData('messages')->currentPage());
+        // Only the 5 messages on the visible newest page are marked read.
+        $this->assertSame(30, Message::where('conversation_id', $conversation->id)->whereNull('read_at')->count());
+        $pageOne = $this->actingAs($this->teacher)->get(route('messages.show', ['conversation' => $conversation, 'page' => 1]));
+        $pageOne->assertOk();
+        $this->assertSame(30, $pageOne->viewData('messages')->count());
         $this->assertSame(0, Message::where('conversation_id', $conversation->id)->whereNull('read_at')->count());
 
         // Demoted/inactive teacher cannot receive new messages in this conversation.
@@ -528,7 +531,7 @@ class ProductionAuditTest extends TestCase
             'notifiable_id' => $this->student->id, 'data' => json_encode(['title' => 'Hi', 'body' => 'Body', 'url' => 'https://evil.example/phish']),
             'created_at' => now(), 'updated_at' => now(),
         ]);
-        $this->actingAs($this->student)->get(route('notifications.read', $id))->assertRedirect(route('notifications.index'));
+        $this->actingAs($this->student)->post(route('notifications.read', $id))->assertRedirect(route('notifications.index'));
 
         $localId = (string) Str::uuid();
         DB::table('notifications')->insert([
@@ -536,9 +539,10 @@ class ProductionAuditTest extends TestCase
             'notifiable_id' => $this->student->id, 'data' => json_encode(['title' => 'Hi', 'body' => 'Body', 'url' => '/dashboard']),
             'created_at' => now(), 'updated_at' => now(),
         ]);
-        $this->actingAs($this->student)->get(route('notifications.read', $localId))->assertRedirect('/dashboard');
+        $this->actingAs($this->student)->post(route('notifications.read', $localId))->assertRedirect('/dashboard');
         $other = User::factory()->create();
-        $this->actingAs($other)->get(route('notifications.read', $localId))->assertNotFound();
+        $this->actingAs($other)->post(route('notifications.read', $localId))->assertNotFound();
+        $this->actingAs($this->student)->get(route('notifications.read', $localId))->assertStatus(405);
     }
 
     public function test_otp_normalizes_arabic_digits_and_phone_change_verify_uses_ip_limit(): void

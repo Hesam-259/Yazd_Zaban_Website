@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
 
@@ -117,13 +118,67 @@ class OtpService
         }
     }
 
-    /** Send one persisted OTP. Success/failure is stored without ever logging the code. */
-    public function deliver(OtpCode $otp): void
+    /** Atomically claim one OTP row for delivery. A stale worker loses the claim token. */
+    private function claimForDelivery(OtpCode $otp, ?string $expectedToken = null): ?OtpCode
     {
-        $attempts = (int) $otp->delivery_attempts + 1;
+        return DB::transaction(function () use ($otp, $expectedToken) {
+            $locked = OtpCode::query()->lockForUpdate()->find($otp->id);
+            if (! $locked) {
+                return null;
+            }
+            if ($locked->consumed_at || $locked->expires_at->isPast()) {
+                $locked->update(['delivery_status' => 'expired', 'delivery_claim_token' => null, 'delivery_claimed_at' => null, 'next_delivery_at' => null]);
+
+                return null;
+            }
+            if ($expectedToken !== null) {
+                if ($locked->delivery_claim_token !== $expectedToken || $locked->delivery_status !== 'sending') {
+                    return null;
+                }
+
+                return $locked;
+            }
+            $max = max(1, (int) config('yazd.otp.delivery_max_attempts', 3));
+            if ((int) $locked->delivery_attempts >= $max || ($locked->next_delivery_at && $locked->next_delivery_at->isFuture())) {
+                return null;
+            }
+            if ($locked->delivery_status === 'sending' && $locked->delivery_claimed_at && $locked->delivery_claimed_at->gt(now()->subSeconds(180))) {
+                return null;
+            }
+            $token = Str::random(40);
+            $locked->update([
+                'delivery_status' => 'sending',
+                'delivery_claim_token' => $token,
+                'delivery_claimed_at' => now(),
+                'delivery_attempts' => (int) $locked->delivery_attempts + 1,
+            ]);
+
+            return $locked->refresh();
+        });
+    }
+
+    /** Send one claimed OTP. Success/failure is stored without ever logging the code. */
+    public function deliver(OtpCode $otp, ?string $claimToken = null): void
+    {
+        $claimed = $claimToken
+            ? $this->claimForDelivery($otp, $claimToken)
+            : $this->claimForDelivery($otp);
+        if (! $claimed) {
+            return;
+        }
+        $token = (string) $claimed->delivery_claim_token;
+        $attempts = (int) $claimed->delivery_attempts;
+        $finish = function (array $data) use ($claimed, $token) {
+            $affected = OtpCode::query()->whereKey($claimed->id)->where('delivery_claim_token', $token)->update($data + [
+                'delivery_claim_token' => null,
+                'delivery_claimed_at' => null,
+            ]);
+
+            return $affected > 0;
+        };
         if ($this->devModeEnabled()) {
-            $otp->update([
-                'delivery_status' => 'sent', 'delivered_at' => now(), 'delivery_attempts' => $attempts,
+            $finish([
+                'delivery_status' => 'sent', 'delivered_at' => now(),
                 'next_delivery_at' => null, 'last_delivery_error' => null,
             ]);
 
@@ -131,31 +186,42 @@ class OtpService
         }
 
         try {
-            if (! $otp->delivery_payload) {
+            if (! $claimed->delivery_payload) {
                 throw new RuntimeException('OTP delivery payload is missing.');
             }
-            $payload = json_decode(Crypt::decryptString($otp->delivery_payload), true);
+            $payload = json_decode(Crypt::decryptString($claimed->delivery_payload), true);
             $code = (string) ($payload['code'] ?? '');
             $message = (string) ($payload['message'] ?? '');
             if ($code === '' || $message === '') {
                 throw new RuntimeException('OTP delivery payload is invalid.');
             }
-            $this->sms->send($otp->phone, $message);
-            $otp->update([
-                'delivery_status' => 'sent', 'delivered_at' => now(), 'delivery_attempts' => $attempts,
+            $this->sms->send($claimed->phone, $message);
+            $finish([
+                'delivery_status' => 'sent', 'delivered_at' => now(),
                 'next_delivery_at' => null, 'last_delivery_error' => null,
             ]);
         } catch (Throwable $e) {
             $delay = max(5, (int) config('yazd.otp.delivery_retry_delay_seconds', 30));
-            $otp->update([
+            $finish([
                 'delivery_status' => 'failed',
-                'delivery_attempts' => $attempts,
                 'next_delivery_at' => now()->addSeconds($delay),
-                'last_delivery_error' => mb_substr($e->getMessage(), 0, 500),
+                'last_delivery_error' => $this->sanitizeProviderError($e),
             ]);
-            Log::warning('otp.delivery_failed', ['otp_id' => $otp->id, 'attempts' => $attempts]);
-            throw new RuntimeException('SMS delivery failed.', 0, $e);
+            Log::warning('otp.delivery_failed', ['otp_id' => $claimed->id, 'attempts' => $attempts]);
+            throw new RuntimeException('SMS delivery failed.');
         }
+    }
+
+    /** Remove URLs, keys and credentials from provider errors before storage or logging. */
+    public function sanitizeProviderError(Throwable $e): string
+    {
+        $message = $e->getMessage();
+        $message = preg_replace('#https?://\S+#i', '[url]', $message) ?? '';
+        $message = preg_replace('#(api[_-]?key|token|secret|password|authorization)\s*[=:]\s*\S+#i', '$1=[redacted]', $message) ?? '';
+        $message = preg_replace('#/[A-Za-z0-9._-]{16,}/#', '/[redacted]/', $message) ?? '';
+        $message = preg_replace('#\b[A-Za-z0-9_-]{24,}\b#', '[redacted]', $message) ?? '';
+
+        return mb_substr(trim($message), 0, 500);
     }
 
     /** Retry pending/failed deliveries until expiry and maximum attempts. Returns processed count. */
@@ -163,7 +229,13 @@ class OtpService
     {
         $max = max(1, (int) config('yazd.otp.delivery_max_attempts', 3));
         $rows = OtpCode::query()
-            ->whereIn('delivery_status', ['pending', 'failed'])
+            ->where(function ($q) {
+                $q->whereIn('delivery_status', ['pending', 'failed'])
+                    ->orWhere(function ($stale) {
+                        $stale->where('delivery_status', 'sending')
+                            ->where(fn ($s) => $s->whereNull('delivery_claimed_at')->orWhere('delivery_claimed_at', '<=', now()->subSeconds(180)));
+                    });
+            })
             ->whereNull('consumed_at')
             ->where('expires_at', '>', now())
             ->where('delivery_attempts', '<', $max)
@@ -176,8 +248,12 @@ class OtpService
 
         $processed = 0;
         foreach ($rows as $otp) {
+            $claimed = $this->claimForDelivery($otp);
+            if (! $claimed) {
+                continue;
+            }
             try {
-                $this->deliver($otp->fresh());
+                $this->deliver($claimed, (string) $claimed->delivery_claim_token);
             } catch (Throwable) {
                 // Failure is recorded on the row; the next run uses bounded backoff.
             }

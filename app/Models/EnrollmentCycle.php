@@ -6,11 +6,39 @@ use Illuminate\Database\Eloquent\Model;
 
 class EnrollmentCycle extends Model
 {
-    protected $fillable = ['enrollment_id', 'user_id', 'course_id', 'source', 'status', 'started_at', 'completed_at', 'ended_at', 'order_id'];
+    protected $fillable = [
+        'enrollment_id', 'user_id', 'course_id', 'source', 'status', 'started_at', 'completed_at', 'ended_at', 'order_id',
+        'curriculum_version', 'required_lesson_ids', 'required_exercise_ids', 'completion_policy',
+        'completion_min_watch_percent', 'completion_require_exercises',
+    ];
 
     protected function casts(): array
     {
-        return ['started_at' => 'datetime', 'completed_at' => 'datetime', 'ended_at' => 'datetime'];
+        return [
+            'started_at' => 'datetime', 'completed_at' => 'datetime', 'ended_at' => 'datetime',
+            'required_lesson_ids' => 'array', 'required_exercise_ids' => 'array', 'completion_policy' => 'array',
+            'completion_require_exercises' => 'boolean',
+        ];
+    }
+
+    /** @return int[] */
+    public function requiredLessonIds(): array
+    {
+        if (is_array($this->required_lesson_ids)) {
+            return array_map('intval', $this->required_lesson_ids);
+        }
+
+        return array_map('intval', $this->required_lesson_ids ? json_decode($this->required_lesson_ids, true) : []);
+    }
+
+    /** @return int[] */
+    public function requiredExerciseIds(): array
+    {
+        if (is_array($this->required_exercise_ids)) {
+            return array_map('intval', $this->required_exercise_ids);
+        }
+
+        return array_map('intval', $this->required_exercise_ids ? json_decode($this->required_exercise_ids, true) : []);
     }
 
     public function enrollment()

@@ -37,7 +37,8 @@ class PlacementController extends Controller
                 return back()->withInput()->withErrors(['placement' => __('The submitted answers do not match the assessment questions.')]);
             }
         }
-        $result = $this->placement->grade($answers, $request->user(), $request->ip());
+        // Grade with the exact active question set used to validate the submitted keys.
+        $result = $this->placement->grade($answers, $request->user(), $request->ip(), $questions);
         $request->session()->flash('placement_result', $result);
 
         return redirect()->route('placement.result');

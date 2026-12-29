@@ -42,8 +42,17 @@ class MessageController extends Controller
             abort(404);
         }
         abort_unless($conversation->involves($request->user()->id) || $request->user()->isAdmin(), 403);
-        // Load the current page first, then mark only unread messages displayed on that page.
-        $messages = $conversation->messages()->with('sender')->paginate(30)->withQueryString();
+        // Default to the newest page so opening a conversation shows the latest messages.
+        // Only unread messages displayed on the current page are marked as read.
+        $perPage = 30;
+        $total = $conversation->messages()->count();
+        $lastPage = max(1, (int) ceil($total / $perPage));
+        $page = $request->filled('page') ? (int) $request->query('page') : $lastPage;
+        $page = min($lastPage, max(1, $page));
+        $messages = $conversation->messages()->with('sender')
+            ->orderBy('created_at')->orderBy('id')
+            ->paginate($perPage, ['*'], 'page', $page)
+            ->withQueryString();
         $visibleIds = $messages->getCollection()->pluck('id')->all();
         if ($visibleIds !== []) {
             $conversation->messages()

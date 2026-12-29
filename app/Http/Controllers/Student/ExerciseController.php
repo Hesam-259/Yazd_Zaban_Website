@@ -57,14 +57,20 @@ class ExerciseController extends Controller
         if (! feature_enabled('courses')) {
             abort(404);
         }
-        abort_unless($this->enrollments->canAccessExercise($request->user(), $exercise), 404);
         $user = $request->user();
+        $cycleId = $this->exercises->cycleIdForUser($user, $exercise);
+        $inProgressQuery = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
+            ->where('status', 'in_progress');
+        $cycleId ? $inProgressQuery->where('cycle_id', $cycleId) : $inProgressQuery->whereNull('cycle_id');
+        $inProgress = $inProgressQuery->latest('id')->first();
+
+        // An already-authorized attempt uses its snapshot even if content is unpublished later.
+        if (! $inProgress) {
+            abort_unless($this->enrollments->canAccessExercise($user, $exercise), 404);
+        }
+
         $attempt = null;
         $expired = false;
-
-        $inProgress = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
-            ->where('status', 'in_progress')->latest('id')->first();
-
         if ($inProgress) {
             if ($this->exercises->attemptExpired($exercise, $inProgress)) {
                 $inProgress->update(['status' => 'expired', 'submitted_at' => now()]);
@@ -76,15 +82,20 @@ class ExerciseController extends Controller
         // GET never creates an attempt. Every exercise requires an explicit start POST.
         $needsStart = ! $attempt && ! $expired;
 
+        $displayExercise = $exercise->load('course');
+        if ($attempt) {
+            $displayExercise = $this->exercises->exerciseForAttempt($attempt);
+            $displayExercise->setRelation('course', $exercise->course);
+        }
         $questions = $attempt
             ? $this->exercises->questionsForAttempt($attempt)
-            : $exercise->questions()->get();
+            : $displayExercise->questions()->get();
 
         $attempts = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
             ->whereNotIn('status', ['in_progress'])->latest()->limit(10)->get();
 
         return view('student.exercises.show', [
-            'exercise' => $exercise->load('course'),
+            'exercise' => $displayExercise,
             'questions' => $questions,
             'attempts' => $attempts,
             'attempt' => $attempt,
@@ -110,13 +121,20 @@ class ExerciseController extends Controller
         if (! feature_enabled('courses')) {
             abort(404);
         }
-        abort_unless($this->enrollments->canAccessExercise($request->user(), $exercise), 404);
+        $user = $request->user();
+        $attemptId = (int) $request->input('attempt_id', 0);
+        // Submitting an owned attempt uses its snapshot authorization; starting new work needs current access.
+        $ownedAttempt = $attemptId > 0 && ExerciseAttempt::query()
+            ->whereKey($attemptId)->where('user_id', $user->id)->where('exercise_id', $exercise->id)->exists();
+        if (! $ownedAttempt) {
+            abort_unless($this->enrollments->canAccessExercise($user, $exercise), 404);
+        }
         $data = $request->validate([
             'answers' => ['nullable', 'array'],
             'answers.*' => ['nullable', 'string', 'max:5000'],
             'attempt_id' => ['required', 'integer'],
         ]);
-        $outcome = $this->exercises->submit($request->user(), $exercise, $data['answers'] ?? [], (int) $data['attempt_id']);
+        $outcome = $this->exercises->submit($user, $exercise, $data['answers'] ?? [], (int) $data['attempt_id']);
         $attempt = $outcome['attempt'];
 
         return redirect()->route('exercises.result', $attempt)->with('status', ! empty($outcome['already']) ? __('This attempt was already submitted.') : __('Saved.'));
@@ -128,14 +146,16 @@ class ExerciseController extends Controller
             abort(404);
         }
         $user = $request->user();
-        $exercise = $attempt->exercise;
+        $attempt->load('exercise.course');
+        $currentExercise = $attempt->exercise;
         $isGrader = $user->isAdmin()
-            || ($user->isTeacher() && $exercise && ($exercise->course?->teacher_id === $user->id || $exercise->created_by === $user->id));
+            || ($user->isTeacher() && $currentExercise && ($currentExercise->course?->teacher_id === $user->id || $currentExercise->created_by === $user->id));
         abort_unless($attempt->user_id === $user->id || $isGrader, 403);
 
         $revealAnswers = $isGrader || ($attempt->status === 'graded' && ! $attempt->needs_manual_grading);
-
-        $attempt->load('exercise');
+        $displayExercise = $this->exercises->exerciseForAttempt($attempt);
+        $displayExercise->setRelation('course', $currentExercise?->course);
+        $attempt->setRelation('exercise', $displayExercise);
 
         return view('student.exercises.result', [
             'attempt' => $attempt,

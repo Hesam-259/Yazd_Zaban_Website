@@ -7,6 +7,7 @@ use App\Models\Category;
 use App\Models\Certificate;
 use App\Models\Chapter;
 use App\Models\Course;
+use App\Models\EnrollmentCycle;
 use App\Models\Exercise;
 use App\Models\ExerciseAttempt;
 use App\Models\LearningResource;
@@ -118,11 +119,40 @@ class CourseController extends Controller
     public function storeChapter(Request $request, Course $course)
     {
         $data = $request->validate(['title' => ['required', 'string', 'max:200']]);
-        $position = (int) $course->chapters()->max('position') + 1;
-        $chapter = $course->chapters()->create(['title' => $data['title'], 'position' => $position]);
-        AuditService::log('admin.chapters.create', $chapter);
+        $chapter = DB::transaction(function () use ($course, $data) {
+            $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $position = (int) $locked->chapters()->max('position') + 1;
+            $chapter = $locked->chapters()->create(['title' => $data['title'], 'position' => $position]);
+            AuditService::log('admin.chapters.create', $chapter);
+
+            return $chapter;
+        });
 
         return back()->with('status', __('Saved.'));
+    }
+
+    /** @param int[] $lessonIds */
+    private function lessonIdsRequiredByCycles(array $lessonIds): bool
+    {
+        if ($lessonIds === []) {
+            return false;
+        }
+        $required = array_map('intval', $lessonIds);
+        $found = false;
+        EnrollmentCycle::query()->whereNotNull('required_lesson_ids')->orderBy('id')
+            ->chunkById(200, function ($cycles) use ($required, &$found) {
+                foreach ($cycles as $cycle) {
+                    if (array_intersect($cycle->requiredLessonIds(), $required) !== []) {
+                        $found = true;
+
+                        return false;
+                    }
+                }
+
+                return true;
+            });
+
+        return $found;
     }
 
     public function updateChapter(Request $request, Course $course, Chapter $chapter)
@@ -143,10 +173,11 @@ class CourseController extends Controller
             $lockedChapter = Chapter::query()->where('course_id', $lockedCourse->id)->lockForUpdate()->findOrFail($chapter->id);
             $lessons = Lesson::query()->where('chapter_id', $lockedChapter->id)->orderBy('id')->lockForUpdate()->get();
             $lessonIds = $lessons->pluck('id');
-            $exerciseIds = $lessonIds->isEmpty() ? collect() : Exercise::query()->whereIn('lesson_id', $lessonIds)->pluck('id');
+            $exerciseIds = $lessonIds->isEmpty() ? collect() : Exercise::query()->whereIn('lesson_id', $lessonIds)->orderBy('id')->lockForUpdate()->pluck('id');
             $hasHistory = LessonProgress::query()->whereIn('lesson_id', $lessonIds)->exists()
                 || ExerciseAttempt::query()->whereIn('exercise_id', $exerciseIds)->exists()
-                || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists();
+                || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists()
+                || $this->lessonIdsRequiredByCycles($lessonIds->all());
             if ($hasHistory) {
                 return true;
             }
@@ -178,15 +209,19 @@ class CourseController extends Controller
     public function moveChapter(Course $course, Chapter $chapter, string $direction)
     {
         abort_unless($chapter->course_id === $course->id, 404);
-        $chapters = $course->chapters()->get()->values();
-        $index = $chapters->search(fn ($c) => $c->id === $chapter->id);
-        $swapWith = $direction === 'up' ? $index - 1 : $index + 1;
-        if ($swapWith >= 0 && $swapWith < $chapters->count()) {
-            $other = $chapters[$swapWith];
-            $a = $chapter->position;
-            $chapter->update(['position' => $other->position]);
-            $other->update(['position' => $a]);
-        }
+        DB::transaction(function () use ($course, $chapter, $direction) {
+            $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $chapters = $locked->chapters()->lockForUpdate()->get()->values();
+            $index = $chapters->search(fn ($c) => $c->id === $chapter->id);
+            $swapWith = $direction === 'up' ? $index - 1 : $index + 1;
+            if ($swapWith >= 0 && $swapWith < $chapters->count()) {
+                $other = $chapters[$swapWith];
+                $chapter = Chapter::query()->lockForUpdate()->findOrFail($chapter->id);
+                $a = $chapter->position;
+                $chapter->update(['position' => $other->position]);
+                Chapter::query()->whereKey($other->id)->update(['position' => $a]);
+            }
+        });
 
         return back();
     }
@@ -195,14 +230,17 @@ class CourseController extends Controller
     {
         $data = $this->validatedLesson($request, $course);
         $chapterId = $request->input('chapter_id');
-        if ($chapterId) {
-            abort_unless($course->chapters()->where('id', $chapterId)->exists(), 422);
-            $data['chapter_id'] = $chapterId;
-        }
-        $data['position'] = (int) $course->lessons()->max('position') + 1;
-        $lesson = $course->lessons()->create($data + ['slug' => Lesson::uniqueSlug($course->id, $data['title'])]);
-        AuditService::log('admin.lessons.create', $lesson);
-        $course->update(['duration_minutes' => (int) $course->lessons()->sum('duration_minutes')]);
+        DB::transaction(function () use ($course, $chapterId, $data) {
+            $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
+            if ($chapterId) {
+                abort_unless($locked->chapters()->where('id', $chapterId)->exists(), 422);
+                $data['chapter_id'] = $chapterId;
+            }
+            $data['position'] = (int) $locked->lessons()->max('position') + 1;
+            $lesson = $locked->lessons()->create($data + ['slug' => Lesson::uniqueSlug($locked->id, $data['title'])]);
+            AuditService::log('admin.lessons.create', $lesson);
+            $locked->update(['duration_minutes' => (int) $locked->lessons()->sum('duration_minutes')]);
+        });
 
         return back()->with('status', __('Saved.'));
     }
@@ -239,10 +277,11 @@ class CourseController extends Controller
             // Lock order: course -> lesson, matching progress/attempt creation.
             $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
             $lockedLesson = Lesson::query()->where('course_id', $lockedCourse->id)->lockForUpdate()->findOrFail($lesson->id);
-            $exerciseIds = Exercise::query()->where('lesson_id', $lockedLesson->id)->pluck('id');
+            $exerciseIds = Exercise::query()->where('lesson_id', $lockedLesson->id)->orderBy('id')->lockForUpdate()->pluck('id');
             $hasHistory = LessonProgress::query()->where('lesson_id', $lockedLesson->id)->exists()
                 || ExerciseAttempt::query()->whereIn('exercise_id', $exerciseIds)->exists()
-                || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists();
+                || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists()
+                || $this->lessonIdsRequiredByCycles([(int) $lockedLesson->id]);
             if ($hasHistory) {
                 return true;
             }
@@ -262,15 +301,19 @@ class CourseController extends Controller
     public function moveLesson(Course $course, Lesson $lesson, string $direction)
     {
         abort_unless($lesson->course_id === $course->id, 404);
-        $lessons = $course->lessons()->get()->values();
-        $index = $lessons->search(fn ($l) => $l->id === $lesson->id);
-        $swapWith = $direction === 'up' ? $index - 1 : $index + 1;
-        if ($swapWith >= 0 && $swapWith < $lessons->count()) {
-            $other = $lessons[$swapWith];
-            $a = $lesson->position;
-            $lesson->update(['position' => $other->position]);
-            $other->update(['position' => $a]);
-        }
+        DB::transaction(function () use ($course, $lesson, $direction) {
+            $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $lessons = $locked->lessons()->lockForUpdate()->get()->values();
+            $index = $lessons->search(fn ($l) => $l->id === $lesson->id);
+            $swapWith = $direction === 'up' ? $index - 1 : $index + 1;
+            if ($swapWith >= 0 && $swapWith < $lessons->count()) {
+                $other = $lessons[$swapWith];
+                $lesson = Lesson::query()->lockForUpdate()->findOrFail($lesson->id);
+                $a = $lesson->position;
+                $lesson->update(['position' => $other->position]);
+                Lesson::query()->whereKey($other->id)->update(['position' => $a]);
+            }
+        });
 
         return back();
     }
@@ -344,6 +387,12 @@ class CourseController extends Controller
         if (in_array($data['type'], ['video', 'audio'], true) && (int) $data['duration_minutes'] <= 0) {
             throw ValidationException::withMessages([
                 'duration_minutes' => __('Video and audio lessons need a duration greater than zero so progress has a real threshold.'),
+            ]);
+        }
+        if (! empty($data['media_url']) && preg_match('#^(https?:)?//#i', trim((string) $data['media_url']))
+            && ! $data['is_free_preview'] && (int) $course->finalPrice() > 0) {
+            throw ValidationException::withMessages([
+                'media_url' => __('External URLs are public and cannot protect paid lesson media. Upload it to private storage.'),
             ]);
         }
 

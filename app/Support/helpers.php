@@ -105,6 +105,21 @@ if (! function_exists('display_number')) {
     }
 }
 
+if (! function_exists('protected_attempt_media_url')) {
+    /** Return the snapshot media URL for an attempt, or the external public URL when explicit. */
+    function protected_attempt_media_url(int $attemptId, int $questionId, string $field, $media = null, ?string $value = null): ?string
+    {
+        if (is_array($media) && ! empty($media['external'])) {
+            return (string) $media['external'];
+        }
+        if ($value && preg_match('#^(https?:)?//#i', trim((string) $value))) {
+            return $value;
+        }
+
+        return route('media.attempt', ['attempt' => $attemptId, 'question' => $questionId, 'field' => $field]);
+    }
+}
+
 if (! function_exists('protected_media_url')) {
     /** Return a private delivery URL for stored local media; external public URLs stay unchanged. */
     function protected_media_url(string $type, int $id, string $field, ?string $value): ?string

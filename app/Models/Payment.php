@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class Payment extends Model
 {
-    protected $fillable = ['order_id', 'gateway', 'authority', 'reference_id', 'amount', 'status', 'payload', 'verified_at', 'expires_at', 'verification_started_at', 'verification_attempts', 'verification_next_attempt_at', 'verification_lease_expires_at'];
+    protected $fillable = ['order_id', 'gateway', 'authority', 'reference_id', 'amount', 'status', 'payload', 'verified_at', 'expires_at', 'verification_started_at', 'verification_attempts', 'verification_next_attempt_at', 'verification_lease_expires_at', 'verification_lease_token'];
 
     protected function casts(): array
     {

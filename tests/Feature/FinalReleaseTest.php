@@ -188,7 +188,8 @@ class FinalReleaseTest extends TestCase
         $this->actingAs($this->student)->get(route('resources.show', $resource->slug))->assertOk()->assertDontSee('SECRET-BODY-TEXT')->assertDontSee('private-media-file.pdf');
 
         $this->enroll($this->student, $course);
-        $this->actingAs($this->student)->get(route('resources.show', $resource->slug))->assertOk()->assertSee('SECRET-BODY-TEXT')->assertSee('private-media-file.pdf');
+        // Paid resources never expose a public external URL, even to enrolled learners.
+        $this->actingAs($this->student)->get(route('resources.show', $resource->slug))->assertOk()->assertSee('SECRET-BODY-TEXT')->assertDontSee('private-media-file.pdf');
     }
 
     public function test_paid_resource_legacy_public_file_has_no_public_download_fallback(): void

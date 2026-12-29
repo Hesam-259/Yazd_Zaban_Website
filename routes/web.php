@@ -77,6 +77,8 @@ Route::get('/payments/callback/{gateway}', [PaymentController::class, 'callback'
 // Protected media: authorization is checked inside the controller for each request.
 Route::get('/media/protected/{type}/{id}/{field}', [ProtectedMediaController::class, 'show'])
     ->whereNumber('id')->whereIn('type', ['lesson', 'exercise', 'question', 'resource'])->name('media.protected');
+Route::middleware(['auth', 'active'])->get('/media/attempt/{attempt}/{question}/{field}', [ProtectedMediaController::class, 'attempt'])
+    ->whereNumber('attempt')->whereNumber('question')->whereIn('field', ['image_path', 'audio_url', 'media_url'])->name('media.attempt');
 
 /*
 |--------------------------------------------------------------------------
@@ -117,7 +119,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     // Writing and speaking submissions
     Route::get('/submissions', [Student\SubmissionController::class, 'index'])->name('submissions.index');
     Route::get('/submissions/create', [Student\SubmissionController::class, 'create'])->name('submissions.create');
-    Route::post('/submissions', [Student\SubmissionController::class, 'store'])->name('submissions.store');
+    Route::post('/submissions', [Student\SubmissionController::class, 'store'])->middleware('throttle:10,1')->name('submissions.store');
     Route::get('/submissions/{submission}', [Student\SubmissionController::class, 'show'])->name('submissions.show');
     Route::get('/submissions/{submission}/audio', [Student\SubmissionController::class, 'audio'])->name('submissions.audio');
 
@@ -148,7 +150,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     Route::post('/profile/phone/verify', [Student\ProfileController::class, 'verifyPhoneChange'])->middleware('throttle:10,1')->name('profile.phone.verify');
     Route::get('/notifications', [Student\NotificationController::class, 'index'])->name('notifications.index');
     Route::post('/notifications/read-all', [Student\NotificationController::class, 'readAll'])->name('notifications.read-all');
-    Route::get('/notifications/{id}', [Student\NotificationController::class, 'read'])->name('notifications.read');
+    Route::post('/notifications/{id}', [Student\NotificationController::class, 'read'])->name('notifications.read');
 
     Route::get('/messages', [Student\MessageController::class, 'index'])->name('messages.index');
     Route::post('/messages/start', [Student\MessageController::class, 'start'])->middleware('throttle:10,1')->name('messages.start');
@@ -260,6 +262,7 @@ Route::middleware(['auth', 'role:admin'])->prefix('admin')->name('admin.')->grou
     Route::get('/orders', [Admin\OrderController::class, 'index'])->name('orders.index');
     Route::get('/orders/{order}', [Admin\OrderController::class, 'show'])->name('orders.show');
     Route::post('/orders/{order}/refund', [Admin\OrderController::class, 'refund'])->name('orders.refund');
+    Route::post('/orders/{order}/payments/{payment}/reconcile', [Admin\OrderController::class, 'reconcile'])->name('orders.reconcile');
     Route::get('/refunds', [Admin\OrderController::class, 'refunds'])->name('refunds.index');
     Route::post('/refunds/{refund}', [Admin\OrderController::class, 'updateRefund'])->name('refunds.update');
 

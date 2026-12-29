@@ -5,8 +5,11 @@ namespace App\Http\Controllers\Teacher;
 use App\Http\Controllers\Controller;
 use App\Models\Course;
 use App\Models\Lesson;
+use App\Services\AuditService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class LessonController extends Controller
 {
@@ -31,7 +34,11 @@ class LessonController extends Controller
             'title' => ['required', 'string', 'max:190'],
             'type' => ['required', Rule::in(Lesson::TYPES)],
             'content' => ['nullable', 'string', 'max:50000'],
-            'media_url' => ['nullable', 'url:http,https', 'max:500'],
+            'media_url' => ['nullable', 'string', 'max:500', function ($attribute, $value, $fail) {
+                if (! is_string($value) || str_contains($value, '..') || ! preg_match('#^(https?://|/|[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$)#', $value)) {
+                    $fail('Invalid media reference.');
+                }
+            }],
             'duration_minutes' => ['required', 'integer', 'min:0', 'max:600'],
             'objectives' => ['nullable', 'string', 'max:1000'],
             'is_free_preview' => ['nullable', 'boolean'],
@@ -39,7 +46,20 @@ class LessonController extends Controller
         ]);
         $data['is_free_preview'] = (bool) ($data['is_free_preview'] ?? false);
         $data['downloadable'] = (bool) ($data['downloadable'] ?? false);
-        $lesson->update($data);
+        if (! empty($data['media_url']) && preg_match('#^(https?:)?//#i', trim((string) $data['media_url']))
+            && ! $data['is_free_preview'] && (int) $course->finalPrice() > 0) {
+            throw ValidationException::withMessages([
+                'media_url' => __('External URLs are public and cannot protect paid lesson media. Upload it to private storage.'),
+            ]);
+        }
+        DB::transaction(function () use ($course, $lesson, $data) {
+            // Same lock order as progress/attempt creation: course -> lesson.
+            $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $lockedLesson = Lesson::query()->where('course_id', $lockedCourse->id)->lockForUpdate()->findOrFail($lesson->id);
+            $lockedLesson->update($data);
+            $lockedCourse->update(['duration_minutes' => (int) $lockedCourse->lessons()->sum('duration_minutes')]);
+            AuditService::log('teacher.lesson.update', $lockedLesson, ['course_id' => $lockedCourse->id]);
+        });
 
         return back()->with('status', __('Saved.'));
     }
