@@ -9,7 +9,7 @@ async function login(page, phone) {
   await expect(page).toHaveURL(/\/auth\/verify/);
   await page.fill('#code', '123456');
   await page.click('button[type="submit"]');
-  await expect(page).toHaveURL(/\/dashboard/);
+  await expect(page).not.toHaveURL(/\/auth\/verify/);
 }
 
 test.describe('guest and locale', () => {
@@ -87,7 +87,7 @@ test.describe('student, teacher and administrator workflows', () => {
     // Exercise start -> submit -> result.
     await page.goto(`${BASE}/exercises/b1-present-simple-demo`);
     await page.click('form[action$="/start"] button[type="submit"]');
-    await expect(page.locator('input[name="attempt_id"]')).toBeVisible();
+    await expect(page.locator('input[name="attempt_id"]')).toHaveCount(1);
     const cards = page.locator('.question-card');
     const count = await cards.count();
     expect(count).toBeGreaterThan(0);

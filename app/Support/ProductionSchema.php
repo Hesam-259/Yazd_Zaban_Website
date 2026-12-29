@@ -17,6 +17,7 @@ class ProductionSchema
     public static function ensure(): void
     {
         self::ensureColumns();
+        self::ensurePaymentStatusWidth();
         self::ensureCertificateHistoryIndexes();
         self::ensureLessonProgressIndexes();
         self::backfillCycles();
@@ -172,6 +173,23 @@ class ProductionSchema
             && ! Schema::hasIndex('orders', ['user_id', 'orderable_type', 'orderable_id'])) {
             Schema::table('orders', function (Blueprint $table) {
                 $table->index(['user_id', 'orderable_type', 'orderable_id'], 'orders_user_item_index');
+            });
+        }
+    }
+
+    /** MySQL/MariaDB enforce string length; legacy payments.status is too short for reconciliation_required. */
+    private static function ensurePaymentStatusWidth(): void
+    {
+        if (self::isSqlite()) {
+            return;
+        }
+        $row = DB::selectOne(
+            "select CHARACTER_MAXIMUM_LENGTH as len from information_schema.COLUMNS where TABLE_SCHEMA = ? and TABLE_NAME = 'payments' and COLUMN_NAME = 'status'",
+            [DB::connection()->getDatabaseName()]
+        );
+        if ($row && (int) $row->len > 0 && (int) $row->len < 22) {
+            Schema::table('payments', function (Blueprint $table) {
+                $table->string('status', 40)->default('initializing')->change();
             });
         }
     }
