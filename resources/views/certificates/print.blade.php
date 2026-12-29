@@ -18,7 +18,7 @@
         <p class="small muted">{{ site_setting('certificate_disclaimer') }}</p>
     </div>
     <div class="btn-row no-print" style="justify-content:center;margin-top:1.5rem">
-        <button class="btn" type="button" onclick="window.print()">{{ __('Print / Save PDF') }}</button>
+        <button class="btn" type="button" data-print>{{ __('Print / Save PDF') }}</button>
         <a class="btn btn-ghost" href="{{ route('certificates.mine') }}">{{ __('Back') }}</a>
     </div>
 </main>

@@ -190,6 +190,20 @@
     if (recStatus) recStatus.textContent = 'Recording is not supported in this browser. Upload an audio file instead.';
   }
 
+  /* Clear application caches on logout so no previous account data remains offline. */
+  document.querySelectorAll('form[action$="/logout"]').forEach(function (form) {
+    form.addEventListener('submit', function () {
+      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_CACHES' });
+      }
+    });
+  });
+
+  /* Print button without inline JavaScript. */
+  document.querySelectorAll('[data-print]').forEach(function (btn) {
+    btn.addEventListener('click', function () { window.print(); });
+  });
+
   /* Service worker: register and reload once after an update takes control. */
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', function () {

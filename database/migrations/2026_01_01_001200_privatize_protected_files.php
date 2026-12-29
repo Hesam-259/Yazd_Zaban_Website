@@ -12,7 +12,11 @@ return new class extends Migration
 {
     public function up(): void
     {
-        app(ProtectedFilePrivatizer::class)->run();
+        $report = app(ProtectedFilePrivatizer::class)->run();
+        if ($report['unresolved'] > 0) {
+            $sample = collect($report['issues'])->take(5)->map(fn ($i) => "{$i['table']}.{$i['field']}#{$i['id']}:{$i['status']}")->implode(', ');
+            throw new RuntimeException("Protected file migration has {$report['unresolved']} unresolved reference(s): {$sample}. Fix them with php artisan media:privatize --dry-run, then run php artisan migrate.");
+        }
     }
 
     public function down(): void

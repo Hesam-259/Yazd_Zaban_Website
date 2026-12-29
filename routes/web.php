@@ -16,6 +16,7 @@ use App\Http\Controllers\PageController;
 use App\Http\Controllers\PaymentController;
 use App\Http\Controllers\PlacementController;
 use App\Http\Controllers\PreferenceController;
+use App\Http\Controllers\ProtectedMediaController;
 use App\Http\Controllers\ResourceController;
 use App\Http\Controllers\ReviewController;
 use App\Http\Controllers\SitemapController;
@@ -73,6 +74,10 @@ Route::get('/locale/{locale}', [PreferenceController::class, 'locale'])->name('l
 
 Route::get('/payments/callback/{gateway}', [PaymentController::class, 'callback'])->name('payments.callback');
 
+// Protected media: authorization is checked inside the controller for each request.
+Route::get('/media/protected/{type}/{id}/{field}', [ProtectedMediaController::class, 'show'])
+    ->whereNumber('id')->whereIn('type', ['lesson', 'exercise', 'question', 'resource'])->name('media.protected');
+
 /*
 |--------------------------------------------------------------------------
 | Authentication (mobile number + OTP)
@@ -97,7 +102,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     // Learning
     Route::get('/learn/{course:slug}', [Student\LearningController::class, 'course'])->name('learn.course');
     Route::get('/learn/{course:slug}/lessons/{lesson}', [Student\LearningController::class, 'lesson'])->name('learn.lesson');
-    Route::post('/learn/{course:slug}/lessons/{lesson}/progress', [Student\LearningController::class, 'progress'])->name('learn.progress');
+    Route::post('/learn/{course:slug}/lessons/{lesson}/progress', [Student\LearningController::class, 'progress'])->middleware('throttle:lesson-progress')->name('learn.progress');
     Route::get('/learn/{course:slug}/lessons/{lesson}/attachment', [Student\LearningController::class, 'attachment'])->name('learn.attachment');
     Route::post('/courses/{course:slug}/enroll', [Student\EnrollmentController::class, 'store'])->name('courses.enroll');
     Route::post('/courses/{course:slug}/reviews', [ReviewController::class, 'store'])->name('reviews.store');
@@ -107,7 +112,7 @@ Route::middleware(['auth', 'active'])->group(function () {
     Route::get('/exercises/attempts/{attempt}', [Student\ExerciseController::class, 'result'])->name('exercises.result');
     Route::get('/exercises/{exercise:slug}', [Student\ExerciseController::class, 'show'])->name('exercises.show');
     Route::post('/exercises/{exercise:slug}/start', [Student\ExerciseController::class, 'start'])->middleware('throttle:20,1')->name('exercises.start');
-    Route::post('/exercises/{exercise:slug}/submit', [Student\ExerciseController::class, 'submit'])->name('exercises.submit');
+    Route::post('/exercises/{exercise:slug}/submit', [Student\ExerciseController::class, 'submit'])->middleware('throttle:exercise-submit')->name('exercises.submit');
 
     // Writing and speaking submissions
     Route::get('/submissions', [Student\SubmissionController::class, 'index'])->name('submissions.index');

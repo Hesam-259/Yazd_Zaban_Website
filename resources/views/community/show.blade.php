@@ -25,7 +25,7 @@
         @endauth
     </article>
 
-    <h2 style="margin-top:2rem">{{ __('Replies') }} ({{ display_number($replies->count()) }})</h2>
+    <h2 style="margin-top:2rem">{{ __('Replies') }} ({{ display_number($replies->total()) }})</h2>
     @forelse($replies as $reply)
         <article class="card" style="margin-bottom:.8rem" id="reply-{{ $reply->id }}">
             <div class="row-between">
@@ -45,6 +45,7 @@
     @empty
         <p class="muted">{{ __('No replies yet.') }}</p>
     @endforelse
+    {{ $replies->links() }}
 
     @auth
         <form method="POST" action="{{ route('community.reply', $post->slug) }}" class="card form-grid" style="margin-top:1rem">

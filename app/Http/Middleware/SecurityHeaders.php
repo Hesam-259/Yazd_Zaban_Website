@@ -25,9 +25,11 @@ class SecurityHeaders
         ];
 
         if (app()->isProduction() && ! $response->headers->has('Content-Security-Policy')) {
+            $nonce = csp_nonce();
             $response->headers->set('Content-Security-Policy', implode('; ', [
                 "default-src 'self'",
-                "script-src 'self' 'unsafe-inline'",
+                // Scripts are external files or inline scripts carrying the per-response nonce.
+                "script-src 'self' 'nonce-{$nonce}'",
                 "style-src 'self' 'unsafe-inline'",
                 "img-src 'self' data: https:",
                 "media-src 'self' https:",
@@ -38,6 +40,7 @@ class SecurityHeaders
                 "base-uri 'self'",
                 "form-action 'self'",
                 "frame-ancestors 'self'",
+                'upgrade-insecure-requests',
             ]));
         }
 
@@ -55,7 +58,7 @@ class SecurityHeaders
         $privatePath = $request->is(
             'admin/*', 'teacher/*', 'dashboard', 'learn/*', 'exercises*', 'submissions*', 'vocabulary*',
             'bookings*', 'orders*', 'profile*', 'notifications*', 'messages*', 'my/*', 'payments/*',
-            'auth/*', 'logout', 'report', 'newsletter/*', 'certificates/*'
+            'auth/*', 'logout', 'report', 'newsletter/*', 'certificates/*', 'media/protected/*'
         );
         $hasSensitiveHeaders = $response->headers->has('Content-Disposition')
             || $response->headers->has('Set-Cookie')

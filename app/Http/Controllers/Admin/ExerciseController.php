@@ -6,6 +6,7 @@ use App\Models\Course;
 use App\Models\Exercise;
 use App\Models\Lesson;
 use App\Models\Submission;
+use App\Support\QuestionValidator;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -88,7 +89,11 @@ class ExerciseController extends CrudController
             'difficulty' => ['required', 'in:easy,medium,hard'],
             'instructions' => ['nullable', 'string', 'max:5000'],
             'passage' => ['nullable', 'string', 'max:50000'],
-            'media_url' => ['nullable', 'url:http,https', 'max:500'],
+            'media_url' => ['nullable', 'string', 'max:500', function ($attribute, $value, $fail) {
+                if (! is_string($value) || str_contains($value, '..') || ! preg_match('#^(https?://|/|[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$)#', $value)) {
+                    $fail('Invalid media reference.');
+                }
+            }],
             'time_limit_minutes' => ['nullable', 'integer', 'min:1', 'max:300'],
             'randomized' => ['nullable', 'boolean'],
             'is_published' => ['nullable', 'boolean'],
@@ -111,7 +116,39 @@ class ExerciseController extends CrudController
         $data['slug'] = Exercise::uniqueSlug($data['title'], $record?->id);
         $data['created_by'] = $data['created_by'] ?? auth()->id();
 
+        if (! empty($data['is_published'])) {
+            $questions = $record ? $record->questions()->get() : collect();
+            if ($questions->isEmpty()) {
+                throw ValidationException::withMessages(['is_published' => __('Add at least one valid question before publishing this exercise.')]);
+            }
+            foreach ($questions as $question) {
+                $errors = QuestionValidator::errors([
+                    'type' => $question->type,
+                    'question' => $question->question,
+                    'options' => $question->options ?? [],
+                    'correct_answer' => $question->correct_answer,
+                    'points' => $question->points,
+                ]);
+                if ($errors !== []) {
+                    throw ValidationException::withMessages(['is_published' => __('Fix invalid questions before publishing this exercise.')]);
+                }
+            }
+        }
+
         return $data;
+    }
+
+    protected function beforeUpdate(Model $record, array $data): void
+    {
+        $hasHistory = $record->attempts()->exists() || Submission::query()->where('exercise_id', $record->id)->exists();
+        if ($hasHistory) {
+            $newCourse = array_key_exists('course_id', $data) ? (int) ($data['course_id'] ?: 0) : (int) $record->course_id;
+            $newLesson = array_key_exists('lesson_id', $data) ? (int) ($data['lesson_id'] ?: 0) : (int) $record->lesson_id;
+            if ($newCourse !== (int) $record->course_id || $newLesson !== (int) $record->lesson_id) {
+                throw new \RuntimeException(__('An exercise with learner attempts cannot be moved to another course or lesson.'));
+            }
+        }
+        $data['content_version'] = ((int) ($record->content_version ?: 1)) + 1;
     }
 
     protected function beforeDelete(Model $record): void

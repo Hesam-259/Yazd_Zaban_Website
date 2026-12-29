@@ -73,7 +73,8 @@ class FinalReleaseTest extends TestCase
         $this->assertSame('expired', $order->fresh()->status);
 
         $result = $service->handleCallback('test', ['Authority' => $authority, 'Status' => 'OK']);
-        $this->assertSame('expired', $result->status);
+        $this->assertSame('expired', $result->order->status);
+        $this->assertSame($authority, $result->payment->authority);
         $this->assertSame(0, Enrollment::where('user_id', $this->student->id)->where('course_id', $course->id)->count());
         $this->assertDatabaseHas('payments', ['authority' => $authority, 'status' => 'reconciliation_required']);
         $this->assertGreaterThan(0, $this->admin->notifications()->count());
@@ -116,7 +117,7 @@ class FinalReleaseTest extends TestCase
         $service = app(PaymentService::class);
         $order = $service->createOrder($this->student, $course);
         $service->startPayment($order);
-        $order = $service->handleCallback('test', ['Authority' => $order->fresh()->authority, 'Status' => 'OK']);
+        $order = $service->handleCallback('test', ['Authority' => $order->fresh()->authority, 'Status' => 'OK'])->order;
         $total = (int) $order->total_amount;
 
         $first = $service->requestRefund($order, 50000, 'Partial');
@@ -286,13 +287,12 @@ class FinalReleaseTest extends TestCase
         } catch (ValidationException) {
         }
 
-        $first = $service->submit($this->student, $exercise, []);
+        $started = $service->startAttempt($this->student, $exercise);
+        $first = $service->submit($this->student, $exercise, [], $started->id)['attempt'];
         $this->assertSame('graded', $first->status);
-        try {
-            $service->submit($this->student, $exercise, [], $first->id);
-            $this->fail('Finalized attempt must not be overwritten.');
-        } catch (ValidationException) {
-        }
+        $repeat = $service->submit($this->student, $exercise, [], $first->id);
+        $this->assertTrue($repeat['already']);
+        $this->assertSame('graded', $repeat['attempt']->status);
         $this->assertSame(1, ExerciseAttempt::where('exercise_id', $exercise->id)->where('user_id', $this->student->id)->count());
     }
 
@@ -307,7 +307,8 @@ class FinalReleaseTest extends TestCase
         $question = Question::create(['exercise_id' => $exercise->id, 'type' => 'essay', 'question' => 'Explain the rule.', 'correct_answer' => 'SECRET-MODEL-ANSWER', 'explanation' => 'SECRET-EXPLANATION-TEXT', 'points' => 10, 'position' => 1]);
 
         $service = app(ExerciseService::class);
-        $attempt = $service->submit($this->student, $exercise, [$question->id => 'My answer']);
+        $started = $service->startAttempt($this->student, $exercise);
+        $attempt = $service->submit($this->student, $exercise, [$question->id => 'My answer'], $started->id)['attempt'];
         $this->assertSame('submitted', $attempt->status);
         $this->assertTrue($attempt->needs_manual_grading);
 

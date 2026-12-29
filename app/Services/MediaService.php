@@ -63,16 +63,24 @@ class MediaService
         $needles = ['%'.$asset->path.'%', '%'.basename($asset->path).'%'];
 
         $checks = [
-            ['courses', 'thumbnail'], ['lessons', 'media_url'], ['lessons', 'attachment_path'],
+            ['users', 'avatar_path'], ['courses', 'thumbnail'], ['lessons', 'media_url'], ['lessons', 'attachment_path'],
             ['resources', 'file_path'], ['resources', 'media_url'], ['articles', 'cover_image'],
             ['exercises', 'media_url'], ['questions', 'image_path'], ['questions', 'audio_url'],
-            ['submissions', 'audio_path'], ['homepage_sections', 'image'],
+            ['submissions', 'audio_path'], ['homepage_sections', 'image'], ['vocabulary_words', 'audio_url'],
         ];
         foreach ($checks as [$table, $column]) {
             foreach ($needles as $needle) {
                 if (DB::table($table)->where($column, 'like', $needle)->exists()) {
                     return true;
                 }
+            }
+        }
+
+        // Immutable exercise attempt snapshots can still reference a file after the live question changes.
+        foreach ($needles as $needle) {
+            if (DB::table('exercise_attempts')->where('question_snapshot', 'like', $needle)->exists()
+                || DB::table('exercise_attempts')->where('exercise_snapshot', 'like', $needle)->exists()) {
+                return true;
             }
         }
 

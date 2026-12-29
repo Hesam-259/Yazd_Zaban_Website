@@ -105,6 +105,33 @@ if (! function_exists('display_number')) {
     }
 }
 
+if (! function_exists('protected_media_url')) {
+    /** Return a private delivery URL for stored local media; external public URLs stay unchanged. */
+    function protected_media_url(string $type, int $id, string $field, ?string $value): ?string
+    {
+        if (! $value) {
+            return null;
+        }
+        $value = trim((string) $value);
+        if (preg_match('#^(https?:)?//#i', $value) || str_starts_with($value, 'data:')) {
+            return $value;
+        }
+
+        return route('media.protected', ['type' => $type, 'id' => $id, 'field' => $field]);
+    }
+}
+
+if (! function_exists('csp_nonce')) {
+    function csp_nonce(): string
+    {
+        if (! app()->bound('csp_nonce')) {
+            app()->instance('csp_nonce', base64_encode(random_bytes(16)));
+        }
+
+        return (string) app('csp_nonce');
+    }
+}
+
 if (! function_exists('safe_embed_url')) {
     /** Allow iframe embedding only from known HTTPS media hosts. Other URLs stay as plain links. */
     function safe_embed_url(?string $url): ?string

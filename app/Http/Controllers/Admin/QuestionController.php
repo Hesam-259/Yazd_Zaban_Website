@@ -4,9 +4,11 @@ namespace App\Http\Controllers\Admin;
 
 use App\Models\Exercise;
 use App\Models\Question;
+use App\Support\QuestionValidator;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Illuminate\View\View;
 
 class QuestionController extends CrudController
@@ -89,8 +91,16 @@ class QuestionController extends CrudController
             'question' => ['required', 'string', 'max:5000'],
             'options' => ['nullable', 'string', 'max:5000'],
             'correct_answer' => ['nullable', 'string', 'max:2000'],
-            'image_path' => ['nullable', 'string', 'max:500', 'regex:/^(https?:\/\/|\/(?!\/))[^\s]+$/'],
-            'audio_url' => ['nullable', 'url:http,https', 'max:500'],
+            'image_path' => ['nullable', 'string', 'max:500', function ($attribute, $value, $fail) {
+                if (! is_string($value) || str_contains($value, '..') || ! preg_match('#^(https?://|/|[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$)#', $value)) {
+                    $fail('Invalid media reference.');
+                }
+            }],
+            'audio_url' => ['nullable', 'string', 'max:500', function ($attribute, $value, $fail) {
+                if (! is_string($value) || str_contains($value, '..') || ! preg_match('#^(https?://|/|[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$)#', $value)) {
+                    $fail('Invalid media reference.');
+                }
+            }],
             'explanation' => ['nullable', 'string', 'max:3000'],
             'points' => ['nullable', 'integer', 'min:1', 'max:100'],
             'position' => ['nullable', 'integer', 'min:0'],
@@ -103,8 +113,49 @@ class QuestionController extends CrudController
         if ($request->filled('exercise_id')) {
             $data['exercise_id'] = $request->integer('exercise_id');
         }
+        $type = $data['type'] ?? 'multiple_choice';
+        $options = $data['options'] ?? [];
+        if (is_string($options)) {
+            $options = preg_split('/\r\n|\r|\n/', $options);
+        }
+        $options = array_values(array_filter(array_map(fn ($o) => trim((string) $o), (array) $options), fn ($o) => $o !== ''));
+        $correct = trim((string) ($data['correct_answer'] ?? ''));
+        if ($type === 'multiple_choice') {
+            $data['options'] = $options;
+            $data['correct_answer'] = $correct;
+        } elseif ($type === 'true_false') {
+            $data['options'] = ['True', 'False'];
+            $data['correct_answer'] = QuestionValidator::normalizeTrueFalse($correct) ?? $correct;
+        } elseif ($type === 'fill_blank') {
+            $data['options'] = [];
+            $data['correct_answer'] = implode('|', QuestionValidator::alternatives($correct));
+        } else {
+            $data['options'] = [];
+            $data['correct_answer'] = null;
+        }
+        $errors = QuestionValidator::errors($data);
+        if ($errors !== []) {
+            throw ValidationException::withMessages($errors);
+        }
 
         return $data;
+    }
+
+    protected function beforeUpdate(Model $record, array $data): void
+    {
+        $target = (int) ($data['exercise_id'] ?? $record->exercise_id);
+        if ($target !== (int) $record->exercise_id) {
+            $sourceHasAttempts = $record->exercise?->attempts()->exists() ?? false;
+            $targetHasAttempts = Exercise::query()->whereKey($target)->first()?->attempts()->exists() ?? false;
+            if ($sourceHasAttempts || $targetHasAttempts) {
+                throw new \RuntimeException(__('Questions of an exercise with learner attempts cannot be moved to another exercise.'));
+            }
+        }
+    }
+
+    protected function afterSave(Model $record, bool $created): void
+    {
+        Exercise::query()->whereKey($record->exercise_id)->increment('content_version');
     }
 
     protected function beforeDelete(Model $record): void

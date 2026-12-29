@@ -123,7 +123,8 @@ class ProductionAuditTest extends TestCase
         $result = $service->handleCallback('test', ['Authority' => $authority, 'Status' => 'OK']);
         $payment = Payment::where('authority', $authority)->firstOrFail();
 
-        $this->assertSame('cancelled', $result->status);
+        $this->assertSame('cancelled', $result->order->status);
+        $this->assertSame($payment->id, $result->payment->id);
         $this->assertSame('reconciliation_required', $payment->status);
         $this->assertSame('REF-RACE-'.$order->id, $payment->reference_id);
         $this->assertNotNull($payment->verified_at);
@@ -284,6 +285,14 @@ class ProductionAuditTest extends TestCase
         $course = Course::where('slug', 'c2-mastery')->firstOrFail();
         $course->update(['certificate_enabled' => true]);
         $enrollment = $this->enroll($this->student, $course);
+        $cycle = app(EnrollmentService::class)->activeCycle($this->student, $course);
+        foreach ($course->lessons()->pluck('id') as $lessonId) {
+            LessonProgress::create([
+                'user_id' => $this->student->id, 'lesson_id' => $lessonId, 'course_id' => $course->id,
+                'cycle_id' => $cycle->id, 'watched_seconds' => 10, 'completed_at' => now(),
+            ]);
+        }
+        $cycle->update(['status' => 'completed', 'completed_at' => now()]);
         $enrollment->update(['completed_at' => now()]);
         $service = app(CertificateService::class);
 
@@ -298,6 +307,21 @@ class ProductionAuditTest extends TestCase
         $this->actingAs($this->admin)->post(route('admin.certificates.restore', $first))->assertSessionHasErrors('certificate');
         $this->assertNotNull($first->fresh()->revoked_at);
 
+        // A revoked certificate is not reissued in the same completed cycle.
+        $this->assertNull($service->issueIfEligible($this->student, $course));
+
+        // Reactivation starts a new cycle with fresh progress; the old revoked row stays intact.
+        $enrollments = app(EnrollmentService::class);
+        $enrollments->revoke($this->student, $course);
+        $enrollment = $enrollments->enroll($this->student, $course, 'purchase');
+        $cycle = $enrollments->activeCycle($this->student, $course);
+        foreach ($course->lessons()->pluck('id') as $lessonId) {
+            LessonProgress::create([
+                'user_id' => $this->student->id, 'lesson_id' => $lessonId, 'course_id' => $course->id,
+                'cycle_id' => $cycle->id, 'watched_seconds' => 10, 'completed_at' => now(),
+            ]);
+        }
+        $cycle->update(['status' => 'completed', 'completed_at' => now()]);
         $enrollment->update(['completed_at' => now()]);
         $second = $service->issueIfEligible($this->student, $course);
         $this->assertNotNull($second);
@@ -484,6 +508,10 @@ class ProductionAuditTest extends TestCase
         $this->assertSame(30, $show->viewData('messages')->count());
         $this->assertSame(35, $show->viewData('messages')->total());
         $this->assertTrue($show->viewData('messages')->hasPages());
+        // Page one marks only the 30 messages on that page; page two stays unread.
+        $this->assertSame(5, Message::where('conversation_id', $conversation->id)->whereNull('read_at')->count());
+        $pageTwo = $this->actingAs($this->teacher)->get(route('messages.show', ['conversation' => $conversation, 'page' => 2]));
+        $pageTwo->assertOk();
         $this->assertSame(0, Message::where('conversation_id', $conversation->id)->whereNull('read_at')->count());
 
         // Demoted/inactive teacher cannot receive new messages in this conversation.

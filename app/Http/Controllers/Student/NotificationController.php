@@ -37,7 +37,8 @@ class NotificationController extends Controller
 
     public function readAll(Request $request)
     {
-        $request->user()->unreadNotifications->markAsRead();
+        // One scoped bulk update instead of loading every unread notification into memory.
+        $request->user()->unreadNotifications()->update(['read_at' => now()]);
 
         return back()->with('status', __('Saved.'));
     }

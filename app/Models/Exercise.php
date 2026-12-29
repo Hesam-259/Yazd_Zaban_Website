@@ -9,7 +9,7 @@ class Exercise extends Model
 {
     protected $fillable = [
         'course_id', 'lesson_id', 'created_by', 'title', 'slug', 'type', 'level', 'difficulty',
-        'instructions', 'passage', 'media_url', 'time_limit_minutes', 'randomized', 'is_published',
+        'instructions', 'passage', 'media_url', 'time_limit_minutes', 'randomized', 'is_published', 'content_version',
     ];
 
     protected function casts(): array

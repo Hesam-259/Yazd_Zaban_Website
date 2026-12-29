@@ -70,6 +70,10 @@ return [
     'otp' => [
         'length' => 6,
         'ttl_seconds' => (int) env('OTP_TTL_SECONDS', 120),
+        // Must exceed the SMS HTTP timeout plus database work.
+        'lock_seconds' => (int) env('OTP_LOCK_SECONDS', 60),
+        'delivery_max_attempts' => 3,
+        'delivery_retry_delay_seconds' => 30,
         'max_attempts' => 5,
         'resend_cooldown_seconds' => (int) env('OTP_RESEND_COOLDOWN', 60),
         'sends_per_hour' => (int) env('OTP_SENDS_PER_HOUR', 5),
@@ -101,6 +105,10 @@ return [
             'sandbox' => (bool) env('ZARINPAL_SANDBOX', false),
             'callback_url' => env('ZARINPAL_CALLBACK_URL'),
         ],
+        // Recoverable verification lease. A crashed callback becomes recoverable after this window.
+        'verification_lease_seconds' => (int) env('PAYMENT_VERIFICATION_LEASE_SECONDS', 120),
+        'verification_retry_delay_seconds' => (int) env('PAYMENT_VERIFICATION_RETRY_DELAY_SECONDS', 30),
+        'verification_max_attempts' => (int) env('PAYMENT_VERIFICATION_MAX_ATTEMPTS', 5),
     ],
 
     'uploads' => [
@@ -118,7 +126,7 @@ return [
     ],
 
     'progress' => [
-        // Extra seconds allowed per progress report, on top of observed wall-clock time.
+        // One-time grace on the first report of a cycle. Later reports get no extra grace.
         'grace_seconds' => 5,
     ],
 ];

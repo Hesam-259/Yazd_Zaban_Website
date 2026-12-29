@@ -20,6 +20,7 @@
         @empty
             <p class="small muted">{{ __('No items yet.') }}</p>
         @endforelse
+        {{ $registrations->links() }}
     </div>
     <div class="card" style="margin-top:1.2rem">
         <h2>{{ __('Classes') }}</h2>
@@ -36,6 +37,7 @@
         @empty
             <p class="small muted">{{ __('No items yet.') }}</p>
         @endforelse
+        {{ $classBookings->links() }}
     </div>
 </section>
 @endsection

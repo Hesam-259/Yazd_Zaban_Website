@@ -25,8 +25,8 @@ class BookingController extends Controller
     public function index(Request $request)
     {
         return view('student.bookings', [
-            'registrations' => DiscussionRegistration::query()->where('user_id', $request->user()->id)->with('session.teacher')->latest('booked_at')->get(),
-            'classBookings' => ClassBooking::query()->where('user_id', $request->user()->id)->with('slot.teacher')->latest('booked_at')->get(),
+            'registrations' => DiscussionRegistration::query()->where('user_id', $request->user()->id)->with('session.teacher')->latest('booked_at')->paginate(15, ['*'], 'discussions_page')->withQueryString(),
+            'classBookings' => ClassBooking::query()->where('user_id', $request->user()->id)->with('slot.teacher')->latest('booked_at')->paginate(15, ['*'], 'classes_page')->withQueryString(),
         ]);
     }
 

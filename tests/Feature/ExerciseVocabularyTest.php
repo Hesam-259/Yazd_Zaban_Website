@@ -44,8 +44,10 @@ class ExerciseVocabularyTest extends TestCase
         }
         $answers[$exercise->questions->first()->id] = 'wrong';
 
-        $response = $this->actingAs($student)->post(route('exercises.submit', $exercise->slug), ['answers' => $answers]);
-        $attempt = ExerciseAttempt::where('user_id', $student->id)->firstOrFail();
+        $this->actingAs($student)->post(route('exercises.start', $exercise->slug))->assertRedirect();
+        $attempt = ExerciseAttempt::where('user_id', $student->id)->where('status', 'in_progress')->firstOrFail();
+        $response = $this->actingAs($student)->post(route('exercises.submit', $exercise->slug), ['attempt_id' => $attempt->id, 'answers' => $answers]);
+        $attempt->refresh();
         $response->assertRedirect(route('exercises.result', $attempt));
 
         $this->assertSame('graded', $attempt->status);
@@ -62,7 +64,9 @@ class ExerciseVocabularyTest extends TestCase
         $question = $exercise->questions->first();
         $question->update(['type' => 'fill_blank', 'correct_answer' => 'goes|is going']);
 
-        $attempt = app(ExerciseService::class)->submit($student, $exercise, [$question->id => '  Is   Going ']);
+        $service = app(ExerciseService::class);
+        $started = $service->startAttempt($student, $exercise);
+        $attempt = $service->submit($student, $exercise, [$question->id => '  Is   Going '], $started->id)['attempt'];
         $detail = $attempt->answers[$question->id];
         $this->assertTrue($detail['correct']);
     }
@@ -74,8 +78,10 @@ class ExerciseVocabularyTest extends TestCase
         $this->enrollInExerciseCourse($student, $exercise);
         $question = Question::create(['exercise_id' => $exercise->id, 'type' => 'essay', 'question' => 'Write about yourself', 'correct_answer' => '', 'points' => 10]);
 
-        $this->actingAs($student)->post(route('exercises.submit', $exercise->slug), ['answers' => [$question->id => 'My name is ...']]);
-        $attempt = ExerciseAttempt::where('user_id', $student->id)->firstOrFail();
+        $this->actingAs($student)->post(route('exercises.start', $exercise->slug))->assertRedirect();
+        $attempt = ExerciseAttempt::where('user_id', $student->id)->where('status', 'in_progress')->firstOrFail();
+        $this->actingAs($student)->post(route('exercises.submit', $exercise->slug), ['attempt_id' => $attempt->id, 'answers' => [$question->id => 'My name is ...']]);
+        $attempt->refresh();
         $this->assertTrue($attempt->needs_manual_grading);
         $this->assertSame('submitted', $attempt->status);
         $this->assertNull($attempt->score);

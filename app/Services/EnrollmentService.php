@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Certificate;
 use App\Models\Course;
 use App\Models\Enrollment;
+use App\Models\EnrollmentCycle;
 use App\Models\Exercise;
 use App\Models\ExerciseAttempt;
 use App\Models\Lesson;
@@ -17,41 +18,114 @@ class EnrollmentService
 {
     public function __construct(private CertificateService $certificates) {}
 
-    public function enroll(User $user, Course $course, string $source = 'free'): Enrollment
+    public function enroll(User $user, Course $course, string $source = 'free', ?int $orderId = null): Enrollment
     {
-        return DB::transaction(function () use ($user, $course, $source) {
-            $enrollment = Enrollment::query()->firstOrCreate(
-                ['user_id' => $user->id, 'course_id' => $course->id],
-                ['source' => $source, 'status' => 'active', 'enrolled_at' => now(), 'cycle_started_at' => now()],
-            );
+        return DB::transaction(function () use ($user, $course, $source, $orderId) {
+            // Global lock order: user -> course -> enrollment -> cycle.
+            User::query()->whereKey($user->id)->lockForUpdate()->first();
+            $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $enrollment = Enrollment::query()
+                ->where('user_id', $user->id)
+                ->where('course_id', $lockedCourse->id)
+                ->lockForUpdate()
+                ->first();
 
-            if ($enrollment->status !== 'active') {
-                $wasRevoked = $enrollment->status === 'revoked';
-                $enrollment->update([
-                    'status' => 'active',
-                    'source' => $source,
-                    'enrolled_at' => now(),
-                    // Keep old progress and attempts as academic history. A new cycle starts now.
-                    'cycle_started_at' => now(),
-                    'completed_at' => $wasRevoked ? null : $enrollment->completed_at,
-                ]);
-                if ($wasRevoked) {
-                    AuditService::log('enrollment.reactivate', $enrollment, ['user_id' => $user->id, 'course_id' => $course->id, 'source' => $source]);
+            if (! $enrollment) {
+                try {
+                    $enrollment = Enrollment::create([
+                        'user_id' => $user->id,
+                        'course_id' => $lockedCourse->id,
+                        'source' => $source,
+                        'status' => 'active',
+                        'enrolled_at' => now(),
+                        'cycle_started_at' => now(),
+                    ]);
+                } catch (QueryException) {
+                    $enrollment = Enrollment::query()
+                        ->where('user_id', $user->id)
+                        ->where('course_id', $lockedCourse->id)
+                        ->lockForUpdate()
+                        ->firstOrFail();
                 }
+                $cycle = $this->createCycle($enrollment, $source, $orderId);
+                $enrollment->update(['current_cycle_id' => $cycle->id]);
+
+                return $enrollment->refresh();
+            }
+
+            if ($enrollment->status === 'active') {
+                if (! $enrollment->current_cycle_id) {
+                    $cycle = $this->createCycle($enrollment, $source, $orderId);
+                    $enrollment->update(['current_cycle_id' => $cycle->id]);
+                }
+
+                return $enrollment->refresh();
+            }
+
+            $wasRevoked = $enrollment->status === 'revoked';
+            $enrollment->update([
+                'status' => 'active',
+                'source' => $source,
+                'enrolled_at' => now(),
+                'cycle_started_at' => now(),
+                'completed_at' => null,
+            ]);
+            $cycle = $this->createCycle($enrollment, $source, $orderId);
+            $enrollment->update(['current_cycle_id' => $cycle->id]);
+            if ($wasRevoked) {
+                AuditService::log('enrollment.reactivate', $enrollment, [
+                    'user_id' => $user->id, 'course_id' => $lockedCourse->id, 'source' => $source, 'cycle_id' => $cycle->id,
+                ]);
             }
 
             return $enrollment->refresh();
         });
     }
 
-    /** Revoke access (e.g. after a full refund). Existing progress and certificates are revoked too. */
+    private function createCycle(Enrollment $enrollment, string $source, ?int $orderId = null): EnrollmentCycle
+    {
+        return EnrollmentCycle::create([
+            'enrollment_id' => $enrollment->id,
+            'user_id' => $enrollment->user_id,
+            'course_id' => $enrollment->course_id,
+            'source' => $source,
+            'status' => 'active',
+            'started_at' => now(),
+            'order_id' => $orderId,
+        ]);
+    }
+
+    /** Revoke access (e.g. after a full refund). History and certificates stay, certificates become revoked. */
     public function revoke(User $user, Course $course): void
     {
-        Enrollment::query()->where('user_id', $user->id)->where('course_id', $course->id)
-            ->update(['status' => 'revoked']);
-        Certificate::query()->where('user_id', $user->id)->where('course_id', $course->id)
-            ->whereNull('revoked_at')->update(['revoked_at' => now(), 'revocation_reason' => 'Enrollment revoked']);
-        AuditService::log('enrollment.revoke', null, ['user_id' => $user->id, 'course_id' => $course->id]);
+        DB::transaction(function () use ($user, $course) {
+            // Same lock order as certificate issuance: user -> course -> enrollment -> cycle -> certificates.
+            User::query()->whereKey($user->id)->lockForUpdate()->first();
+            Course::query()->whereKey($course->id)->lockForUpdate()->first();
+            $enrollment = Enrollment::query()
+                ->where('user_id', $user->id)
+                ->where('course_id', $course->id)
+                ->lockForUpdate()
+                ->first();
+            if ($enrollment) {
+                $enrollment->update(['status' => 'revoked']);
+                if ($enrollment->current_cycle_id) {
+                    EnrollmentCycle::query()->whereKey($enrollment->current_cycle_id)->whereNull('ended_at')
+                        ->update(['status' => 'revoked', 'ended_at' => now()]);
+                }
+            }
+            $certificates = Certificate::query()
+                ->where('user_id', $user->id)
+                ->where('course_id', $course->id)
+                ->whereNull('revoked_at')
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            foreach ($certificates as $certificate) {
+                $certificate->update(['revoked_at' => now(), 'revocation_reason' => 'Enrollment revoked']);
+            }
+            AuditService::log('enrollment.revoke', $enrollment, ['user_id' => $user->id, 'course_id' => $course->id]);
+        });
     }
 
     public function hasAccess(?User $user, Course $course): bool
@@ -65,7 +139,7 @@ class EnrollmentService
         if ($user->isAdmin()) {
             return true;
         }
-        if ($user->isTeacher() && $course->teacher_id === $user->id) {
+        if ($user->isTeacher() && (int) $course->teacher_id === (int) $user->id) {
             return true;
         }
 
@@ -76,13 +150,6 @@ class EnrollmentService
             ->exists();
     }
 
-    /**
-     * Exercise access rules:
-     * - admin / teacher of the course: allowed
-     * - exercise without a course (standalone): any authenticated active user
-     * - exercise in a course: requires course access (enrollment or teacher/admin)
-     * - exercises in unpublished courses are hidden from non-admins
-     */
     public function canAccessExercise(?User $user, Exercise $exercise): bool
     {
         if (! $user || ! $user->is_active) {
@@ -105,7 +172,6 @@ class EnrollmentService
             return true;
         }
         if ($course->status === 'archived') {
-            // Existing active enrollments keep access to archived courses. Other visitors do not.
             return $this->hasAccess($user, $course);
         }
         if (! $course->isPublished()) {
@@ -120,40 +186,89 @@ class EnrollmentService
         return Enrollment::query()->where('user_id', $user->id)->where('course_id', $course->id)->first();
     }
 
-    /** @return array{total:int, completed:int, percent:int} */
-    public function progressSummary(User $user, Course $course): array
+    public function activeEnrollment(User $user, Course $course): ?Enrollment
     {
-        $total = Lesson::query()->where('course_id', $course->id)->count();
-        $cutoff = $this->enrollmentFor($user, $course)?->cycle_started_at;
-        $completed = LessonProgress::query()
+        return Enrollment::query()
             ->where('user_id', $user->id)
             ->where('course_id', $course->id)
-            ->whereNotNull('completed_at')
-            ->when($cutoff, fn ($q) => $q->where('completed_at', '>=', $cutoff))
-            ->count();
-        $percent = $total > 0 ? (int) floor($completed / $total * 100) : 0;
+            ->where('status', 'active')
+            ->first();
+    }
 
-        return ['total' => $total, 'completed' => $completed, 'percent' => $percent];
+    public function activeCycle(User $user, Course $course): ?EnrollmentCycle
+    {
+        $enrollment = $this->activeEnrollment($user, $course);
+        if (! $enrollment) {
+            return null;
+        }
+        if (! $enrollment->current_cycle_id) {
+            return DB::transaction(function () use ($enrollment) {
+                $locked = Enrollment::query()->whereKey($enrollment->id)->lockForUpdate()->first();
+                if (! $locked) {
+                    return null;
+                }
+                if ($locked->current_cycle_id) {
+                    return EnrollmentCycle::query()->whereKey($locked->current_cycle_id)->first();
+                }
+                $cycle = EnrollmentCycle::create([
+                    'enrollment_id' => $locked->id,
+                    'user_id' => $locked->user_id,
+                    'course_id' => $locked->course_id,
+                    'source' => $locked->source ?? 'free',
+                    'status' => $locked->completed_at ? 'completed' : 'active',
+                    'started_at' => $locked->cycle_started_at ?? $locked->enrolled_at ?? now(),
+                    'completed_at' => $locked->completed_at,
+                ]);
+                $locked->update(['current_cycle_id' => $cycle->id]);
+
+                return $cycle;
+            });
+        }
+
+        return EnrollmentCycle::query()->whereKey($enrollment->current_cycle_id)->first();
+    }
+
+    /** @return array{total:int, completed:int, percent:int, cycle_id:?int} */
+    public function progressSummary(User $user, Course $course): array
+    {
+        $lessonIds = Lesson::query()->where('course_id', $course->id)->pluck('id');
+        $total = $lessonIds->count();
+        $cycle = $this->activeCycle($user, $course);
+        $completed = 0;
+        if ($cycle) {
+            $completed = LessonProgress::query()
+                ->where('user_id', $user->id)
+                ->where('course_id', $course->id)
+                ->where('cycle_id', $cycle->id)
+                ->whereIn('lesson_id', $lessonIds)
+                ->whereNotNull('completed_at')
+                ->distinct('lesson_id')
+                ->count('lesson_id');
+        }
+        $percent = $total > 0 ? (int) floor(min($completed, $total) / $total * 100) : 0;
+
+        return ['total' => $total, 'completed' => $completed, 'percent' => $percent, 'cycle_id' => $cycle?->id];
     }
 
     public function meetsCompletionRules(User $user, Course $course): bool
     {
+        $cycle = $this->activeCycle($user, $course);
+        if (! $cycle) {
+            return false;
+        }
         $summary = $this->progressSummary($user, $course);
         if ($summary['total'] === 0 || $summary['completed'] < $summary['total']) {
             return false;
         }
         if ($course->completion_require_exercises) {
-            $cutoff = $this->enrollmentFor($user, $course)?->cycle_started_at;
             $exerciseIds = Exercise::query()->where('course_id', $course->id)->where('is_published', true)->pluck('id');
             foreach ($exerciseIds as $exerciseId) {
-                // Only a genuinely graded attempt from the current enrollment cycle can satisfy
-                // completion. Old attempts are preserved but do not count after repurchase.
                 $best = ExerciseAttempt::query()
                     ->where('exercise_id', $exerciseId)
                     ->where('user_id', $user->id)
+                    ->where('cycle_id', $cycle->id)
                     ->where('status', 'graded')
                     ->whereNotNull('score')
-                    ->when($cutoff, fn ($q) => $q->where('submitted_at', '>=', $cutoff))
                     ->orderByDesc('score')
                     ->first();
                 if (! $best || (float) $best->max_score <= 0 || ((float) $best->score / (float) $best->max_score) < 0.6) {
@@ -166,63 +281,86 @@ class EnrollmentService
     }
 
     /**
-     * Record lesson progress. The client cannot jump progress forward:
-     * the server caps any increase to the elapsed wall-clock time since the previous
-     * report (plus a small grace value). Completion still uses server rules:
-     * - video/audio: watched time >= course min_watch_percent of lesson duration
-     * - text/pdf: explicit complete action
+     * Record lesson progress for the active enrollment cycle.
+     * Credited time is capped by real server elapsed time. The grace value is applied only
+     * on the first report for a cycle; later reports get no new grace, so request frequency
+     * cannot multiply credited watch time. Preview progress has no cycle and never counts later.
      */
     public function recordProgress(User $user, Course $course, Lesson $lesson, int $watchedSeconds, int $lastPosition, bool $explicitComplete): LessonProgress
     {
-        $durationSeconds = (int) $lesson->duration_minutes * 60;
-        $isMedia = in_array($lesson->type, ['video', 'audio'], true) && $durationSeconds > 0;
+        $durationSeconds = max(0, (int) $lesson->duration_minutes * 60);
+        $isMedia = in_array($lesson->type, ['video', 'audio'], true);
         $grace = max(0, (int) config('yazd.progress.grace_seconds', 5));
+        $result = DB::transaction(function () use ($user, $course, $lesson, $watchedSeconds, $lastPosition, $explicitComplete, $durationSeconds, $isMedia, $grace) {
+            // Global lock order: user -> course -> lesson -> enrollment -> cycle -> progress.
+            User::query()->whereKey($user->id)->lockForUpdate()->first();
+            $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
+            Lesson::query()->lockForUpdate()->findOrFail($lesson->id);
 
-        return DB::transaction(function () use ($user, $course, $lesson, $watchedSeconds, $lastPosition, $explicitComplete, $durationSeconds, $isMedia, $grace) {
-            $progress = LessonProgress::query()
+            $enrollment = Enrollment::query()
                 ->where('user_id', $user->id)
-                ->where('lesson_id', $lesson->id)
+                ->where('course_id', $lockedCourse->id)
+                ->where('status', 'active')
                 ->lockForUpdate()
                 ->first();
+            $cycle = null;
+            if ($enrollment) {
+                if (! $enrollment->current_cycle_id) {
+                    $cycle = EnrollmentCycle::create([
+                        'enrollment_id' => $enrollment->id,
+                        'user_id' => $enrollment->user_id,
+                        'course_id' => $enrollment->course_id,
+                        'source' => $enrollment->source ?? 'free',
+                        'status' => 'active',
+                        'started_at' => $enrollment->cycle_started_at ?? $enrollment->enrolled_at ?? now(),
+                        'completed_at' => $enrollment->completed_at,
+                    ]);
+                    $enrollment->update(['current_cycle_id' => $cycle->id]);
+                } else {
+                    $cycle = EnrollmentCycle::query()->whereKey($enrollment->current_cycle_id)->lockForUpdate()->first();
+                }
+            }
+            $cycleId = $cycle?->id;
+
+            $query = LessonProgress::query()
+                ->where('user_id', $user->id)
+                ->where('lesson_id', $lesson->id);
+            $cycleId ? $query->where('cycle_id', $cycleId) : $query->whereNull('cycle_id');
+            $progress = $query->lockForUpdate()->first();
+
             if (! $progress) {
                 try {
                     $progress = LessonProgress::create([
                         'user_id' => $user->id,
                         'lesson_id' => $lesson->id,
-                        'course_id' => $course->id,
+                        'course_id' => $lockedCourse->id,
+                        'cycle_id' => $cycleId,
                         'watched_seconds' => 0,
                         'last_position_seconds' => 0,
                     ]);
                 } catch (QueryException) {
-                    // Another request created the same progress row first (unique user/lesson).
-                    $progress = LessonProgress::query()
-                        ->where('user_id', $user->id)
-                        ->where('lesson_id', $lesson->id)
-                        ->lockForUpdate()
-                        ->firstOrFail();
+                    $query = LessonProgress::query()->where('user_id', $user->id)->where('lesson_id', $lesson->id);
+                    $cycleId ? $query->where('cycle_id', $cycleId) : $query->whereNull('cycle_id');
+                    $progress = $query->lockForUpdate()->firstOrFail();
                 }
             }
-            $progress->course_id = $course->id;
 
             $previous = (int) $progress->watched_seconds;
             $now = now();
-            if ($progress->exists && $progress->last_activity_at) {
-                $elapsed = max(0, (int) $progress->last_activity_at->diffInSeconds($now, true));
-                $allowedIncrease = $elapsed + $grace;
+            if ($progress->last_activity_at) {
+                $elapsed = max(0, $now->getTimestamp() - $progress->last_activity_at->getTimestamp());
+                $allowedIncrease = $elapsed;
             } else {
-                // First report: only the small grace window is allowed.
+                // First report in this cycle may use the grace value once.
                 $allowedIncrease = $grace;
             }
 
             $requested = max(0, $watchedSeconds);
-            if ($requested < 0) {
-                $requested = 0;
-            }
-            if ($isMedia) {
+            if ($durationSeconds > 0) {
                 $requested = min($requested, $durationSeconds);
             }
             $increase = min(max(0, $requested - $previous), $allowedIncrease);
-            $newWatched = min($previous + $increase, $isMedia ? $durationSeconds : max($previous, $requested));
+            $newWatched = min($previous + $increase, $durationSeconds > 0 ? $durationSeconds : max($previous, $requested));
             $progress->watched_seconds = max($previous, $newWatched);
             $progress->last_activity_at = $now;
 
@@ -233,11 +371,14 @@ class EnrollmentService
             $progress->last_position_seconds = max(0, $position);
 
             if (! $progress->completed_at) {
-                $thresholdPercent = max(1, min(100, (int) $course->completion_min_watch_percent));
                 if ($isMedia) {
-                    $needed = (int) ceil($durationSeconds * $thresholdPercent / 100);
-                    if ($progress->watched_seconds >= $needed) {
-                        $progress->completed_at = $now;
+                    // Zero-duration media has no reliable watch threshold; it cannot auto-complete.
+                    if ($durationSeconds > 0) {
+                        $thresholdPercent = max(1, min(100, (int) $lockedCourse->completion_min_watch_percent));
+                        $needed = (int) ceil($durationSeconds * $thresholdPercent / 100);
+                        if ($progress->watched_seconds >= $needed) {
+                            $progress->completed_at = $now;
+                        }
                     }
                 } elseif ($explicitComplete) {
                     $progress->completed_at = $now;
@@ -245,25 +386,53 @@ class EnrollmentService
             }
 
             $progress->save();
-            if ($progress->completed_at) {
-                $this->refreshCompletion($user, $course);
-            }
 
-            return $progress;
+            return ['progress' => $progress, 'cycle_id' => $cycleId];
         });
+
+        $progress = $result['progress'];
+        if ($progress->completed_at && $result['cycle_id']) {
+            $this->refreshCompletion($user, $course);
+        }
+
+        return $progress->refresh();
     }
 
     public function refreshCompletion(User $user, Course $course): ?Enrollment
     {
-        $enrollment = Enrollment::query()->where('user_id', $user->id)->where('course_id', $course->id)->where('status', 'active')->first();
-        if (! $enrollment) {
-            return null;
-        }
-        if ($enrollment->completed_at) {
+        $newlyCompleted = false;
+        $enrollment = DB::transaction(function () use ($user, $course, &$newlyCompleted) {
+            // Global lock order: user -> course -> enrollment -> cycle.
+            User::query()->whereKey($user->id)->lockForUpdate()->first();
+            Course::query()->whereKey($course->id)->lockForUpdate()->first();
+            $enrollment = Enrollment::query()
+                ->where('user_id', $user->id)
+                ->where('course_id', $course->id)
+                ->where('status', 'active')
+                ->lockForUpdate()
+                ->first();
+            if (! $enrollment || ! $enrollment->current_cycle_id) {
+                return null;
+            }
+            $cycle = EnrollmentCycle::query()->whereKey($enrollment->current_cycle_id)->lockForUpdate()->first();
+            if (! $cycle) {
+                return $enrollment;
+            }
+            if ($enrollment->completed_at && $cycle->completed_at) {
+                return $enrollment;
+            }
+            if (! $this->meetsCompletionRules($user, $course)) {
+                return $enrollment;
+            }
+            $now = now();
+            $cycle->update(['completed_at' => $cycle->completed_at ?? $now, 'status' => 'completed']);
+            $enrollment->update(['completed_at' => $now]);
+            $newlyCompleted = true;
+
             return $enrollment;
-        }
-        if ($this->meetsCompletionRules($user, $course)) {
-            $enrollment->update(['completed_at' => now()]);
+        });
+
+        if ($newlyCompleted && $enrollment) {
             $this->certificates->issueIfEligible($user, $course);
         }
 
@@ -272,8 +441,8 @@ class EnrollmentService
 
     public function activateCoursePurchase(User $user, Course $course, int $orderId): Enrollment
     {
-        return DB::transaction(function () use ($user, $course) {
-            return $this->enroll($user, $course, 'purchase');
+        return DB::transaction(function () use ($user, $course, $orderId) {
+            return $this->enroll($user, $course, 'purchase', $orderId);
         });
     }
 }

@@ -42,8 +42,16 @@ class MessageController extends Controller
             abort(404);
         }
         abort_unless($conversation->involves($request->user()->id) || $request->user()->isAdmin(), 403);
-        $conversation->messages()->where('sender_id', '!=', $request->user()->id)->whereNull('read_at')->update(['read_at' => now()]);
+        // Load the current page first, then mark only unread messages displayed on that page.
         $messages = $conversation->messages()->with('sender')->paginate(30)->withQueryString();
+        $visibleIds = $messages->getCollection()->pluck('id')->all();
+        if ($visibleIds !== []) {
+            $conversation->messages()
+                ->whereIn('id', $visibleIds)
+                ->where('sender_id', '!=', $request->user()->id)
+                ->whereNull('read_at')
+                ->update(['read_at' => now()]);
+        }
 
         return view('messages.show', [
             'conversation' => $conversation->load(['student', 'teacher']),

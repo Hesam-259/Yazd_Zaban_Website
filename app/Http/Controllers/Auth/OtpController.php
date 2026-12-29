@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Referral;
 use App\Models\User;
 use App\Services\OtpService;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -70,30 +71,43 @@ class OtpController extends Controller
             '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4', '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
             '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4', '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
         ]);
+        $existing = User::query()->where('phone', $phone)->first();
+        $registrationOpen = filter_var(site_setting('registration_open', '1'), FILTER_VALIDATE_BOOL);
+        // Check before consuming the code so a closed registration or disabled account does not
+        // force an unnecessary new OTP request.
+        if (! $existing && ! $registrationOpen) {
+            return back()->withErrors(['code' => __('Registration is currently closed for new accounts.')]);
+        }
+        if ($existing && ! $existing->is_active) {
+            return back()->withErrors(['code' => __('auth.account_disabled')]);
+        }
+
         try {
             $this->otp->verify($phone, $code, 'login', $request->ip());
         } catch (OtpException $e) {
             return back()->withErrors(['code' => $e->getMessage()]);
         }
 
-        $existing = User::query()->where('phone', $phone)->first();
-        $registrationOpen = filter_var(site_setting('registration_open', '1'), FILTER_VALIDATE_BOOL);
-        if (! $existing && ! $registrationOpen) {
-            return back()->withErrors(['code' => __('Registration is currently closed for new accounts.')]);
+        try {
+            $user = $existing ?: DB::transaction(function () use ($phone) {
+                return User::query()->firstOrCreate(
+                    ['phone' => $phone],
+                    [
+                        'name' => (app()->getLocale() === 'fa' ? 'زبان‌آموز ' : 'Learner ').substr($phone, -4),
+                        'role' => 'student',
+                        'locale' => app()->getLocale(),
+                        'is_active' => true,
+                        'referral_code' => Str::upper(Str::random(8)),
+                    ],
+                );
+            });
+        } catch (QueryException) {
+            // Concurrent first registration: use the row created by the other request.
+            $user = User::query()->where('phone', $phone)->first();
+            if (! $user) {
+                return back()->withErrors(['code' => __('auth.sms_failed')]);
+            }
         }
-
-        $user = $existing ?: DB::transaction(function () use ($phone) {
-            return User::query()->firstOrCreate(
-                ['phone' => $phone],
-                [
-                    'name' => (app()->getLocale() === 'fa' ? 'زبان‌آموز ' : 'Learner ').substr($phone, -4),
-                    'role' => 'student',
-                    'locale' => app()->getLocale(),
-                    'is_active' => true,
-                    'referral_code' => Str::upper(Str::random(8)),
-                ],
-            );
-        });
         if ($user->referral_code === null) {
             $user->update(['referral_code' => Str::upper(Str::random(8))]);
         }

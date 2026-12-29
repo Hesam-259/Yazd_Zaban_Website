@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class Enrollment extends Model
 {
-    protected $fillable = ['user_id', 'course_id', 'source', 'status', 'enrolled_at', 'completed_at', 'cycle_started_at'];
+    protected $fillable = ['user_id', 'course_id', 'source', 'status', 'enrolled_at', 'completed_at', 'cycle_started_at', 'current_cycle_id'];
 
     protected function casts(): array
     {
@@ -26,5 +26,15 @@ class Enrollment extends Model
     public function isActive(): bool
     {
         return $this->status === 'active';
+    }
+
+    public function cycles()
+    {
+        return $this->hasMany(EnrollmentCycle::class)->orderBy('id');
+    }
+
+    public function currentCycle()
+    {
+        return $this->belongsTo(EnrollmentCycle::class, 'current_cycle_id');
     }
 }

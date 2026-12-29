@@ -26,23 +26,23 @@ class PaymentController extends Controller
     public function callback(Request $request, string $gateway)
     {
         try {
-            $order = $this->payments->handleCallback($gateway, $request->query());
+            $result = $this->payments->handleCallback($gateway, $request->query());
         } catch (PaymentException $e) {
             return redirect()->route('orders.index')->withErrors(['payment' => $e->getMessage()]);
         } catch (\Throwable) {
             return redirect()->route('orders.index')->withErrors(['payment' => __('payment.invalid_callback')]);
         }
 
-        $order->load('payments');
-        $payment = $order->payments->sortByDesc('id')->first();
+        $order = $result->order;
+        $payment = $result->payment;
 
-        if ($order->status === 'paid') {
+        if ($order->status === 'paid' && $payment->status === 'verified') {
             $key = 'status';
             $message = __('payment.paid');
-        } elseif ($payment && $payment->status === 'reconciliation_required') {
+        } elseif ($payment->status === 'reconciliation_required') {
             $key = 'error';
             $message = __('payment.reconciliation_required');
-        } elseif ($payment && in_array($payment->status, ['initializing', 'initiated', 'verifying'], true)) {
+        } elseif (in_array($payment->status, ['initializing', 'initiated', 'verifying'], true)) {
             $key = 'status';
             $message = __('payment.verifying');
         } else {

@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class Certificate extends Model
 {
-    protected $fillable = ['user_id', 'course_id', 'code', 'issued_at', 'revoked_at', 'revocation_reason'];
+    protected $fillable = ['user_id', 'course_id', 'cycle_id', 'code', 'issued_at', 'revoked_at', 'revocation_reason'];
 
     protected function casts(): array
     {
@@ -21,6 +21,11 @@ class Certificate extends Model
     public function course()
     {
         return $this->belongsTo(Course::class);
+    }
+
+    public function cycle()
+    {
+        return $this->belongsTo(EnrollmentCycle::class, 'cycle_id');
     }
 
     public function isValid(): bool

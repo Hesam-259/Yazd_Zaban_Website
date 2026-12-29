@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Exercise;
 use App\Models\Submission;
 use App\Services\EnrollmentService;
+use App\Services\ProtectedMediaService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 
@@ -117,18 +118,14 @@ class SubmissionController extends Controller
         return view('student.submissions.show', ['submission' => $submission->load(['exercise', 'grader', 'user', 'course'])]);
     }
 
-    public function audio(Request $request, Submission $submission)
+    public function audio(Request $request, Submission $submission, ProtectedMediaService $media)
     {
         $user = $request->user();
         $allowed = $submission->user_id === $user->id || $this->canReview($user, $submission);
         abort_unless($allowed, 403);
-        abort_unless($submission->audio_path && ! str_contains($submission->audio_path, '..'), 404);
-        abort_unless(Storage::disk('local')->exists($submission->audio_path), 404);
+        $path = $media->normalizePath($submission->audio_path);
+        abort_unless($path && Storage::disk('local')->exists($path), 404);
 
-        return Storage::disk('local')->response($submission->audio_path, null, [
-            'Content-Disposition' => 'inline',
-            'Cache-Control' => 'private, no-store',
-            'X-Content-Type-Options' => 'nosniff',
-        ]);
+        return $media->stream($path, $media->mimeForPath($path), basename($path), false, $request);
     }
 }

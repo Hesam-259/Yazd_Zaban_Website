@@ -3,7 +3,7 @@
 @section('meta_description', \Illuminate\Support\Str::limit(strip_tags($course->description), 155))
 @section('og_type', 'article')
 @push('meta')
-<script type="application/ld+json">{!! json_encode(['@context' => 'https://schema.org', '@type' => 'Course', 'name' => $course->title, 'description' => \Illuminate\Support\Str::limit(strip_tags($course->description), 200), 'provider' => ['@type' => 'Organization', 'name' => 'Yazd Zaban'], 'educationalLevel' => $course->level], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) !!}</script>
+<script type="application/ld+json" nonce="{{ csp_nonce() }}">{!! json_encode(['@context' => 'https://schema.org', '@type' => 'Course', 'name' => $course->title, 'description' => \Illuminate\Support\Str::limit(strip_tags($course->description), 200), 'provider' => ['@type' => 'Organization', 'name' => 'Yazd Zaban'], 'educationalLevel' => $course->level], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) !!}</script>
 @endpush
 @section('content')
 <section class="section container">

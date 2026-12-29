@@ -45,7 +45,7 @@ class CommunityController extends Controller
             abort(404);
         }
         $post = CommunityPost::published()->where('slug', $slug)->with('user')->firstOrFail();
-        $replies = $post->visibleReplies()->with('user')->get();
+        $replies = $post->visibleReplies()->with('user')->paginate(30)->withQueryString();
 
         return view('community.show', ['post' => $post, 'replies' => $replies]);
     }
@@ -62,20 +62,31 @@ class CommunityController extends Controller
             'type' => ['required', 'in:discussion,question'],
         ]);
         $base = Str::slug($data['title']) ?: 'post';
-        $slug = $base;
-        while (CommunityPost::where('slug', $slug)->exists()) {
-            $slug = $base.'-'.Str::lower(Str::random(5));
-        }
         $requireApproval = filter_var(site_setting('community_require_approval', config('yazd.public_defaults.community_require_approval', '1')), FILTER_VALIDATE_BOOL);
-        $post = CommunityPost::create([
-            'user_id' => $request->user()->id,
-            'title' => $data['title'],
-            'slug' => $slug,
-            'body' => $data['body'],
-            'category' => $data['category'],
-            'type' => $data['type'],
-            'status' => $requireApproval ? 'pending' : 'published',
-        ]);
+        $post = null;
+        for ($attempt = 0; $attempt < 5 && ! $post; $attempt++) {
+            $slug = $attempt === 0 ? $base : $base.'-'.Str::lower(Str::random(5));
+            if ($attempt === 0 && CommunityPost::where('slug', $slug)->exists()) {
+                $slug = $base.'-'.Str::lower(Str::random(5));
+            }
+            try {
+                $post = CommunityPost::create([
+                    'user_id' => $request->user()->id,
+                    'title' => $data['title'],
+                    'slug' => $slug,
+                    'body' => $data['body'],
+                    'category' => $data['category'],
+                    'type' => $data['type'],
+                    'status' => $requireApproval ? 'pending' : 'published',
+                ]);
+            } catch (QueryException) {
+                // Unique slug collision from a concurrent request: retry with a new suffix.
+                $post = null;
+            }
+        }
+        if (! $post) {
+            throw ValidationException::withMessages(['title' => __('Could not save the post. Please try again.')]);
+        }
         AuditService::log('community.post.create', $post);
 
         if ($requireApproval) {
@@ -93,24 +104,24 @@ class CommunityController extends Controller
         $post = CommunityPost::published()->where('slug', $slug)->firstOrFail();
         $data = $request->validate(['body' => ['required', 'string', 'max:5000'], 'parent_id' => ['nullable', 'integer']]);
 
-        $parentId = null;
-        if (! empty($data['parent_id'])) {
-            $parent = CommunityReply::query()
-                ->where('post_id', $post->id)
-                ->where('status', 'published')
-                ->find($data['parent_id']);
-            if (! $parent) {
-                throw ValidationException::withMessages(['parent_id' => __('The selected reply does not belong to this post.')]);
-            }
-            if ($this->replyDepth($parent) >= 3) {
-                throw ValidationException::withMessages(['parent_id' => __('Reply nesting is too deep. Reply to the main thread instead.')]);
-            }
-            $parentId = $parent->id;
-        }
-
         $requireApproval = filter_var(site_setting('community_require_approval', config('yazd.public_defaults.community_require_approval', '1')), FILTER_VALIDATE_BOOL);
-        $reply = DB::transaction(function () use ($post, $request, $parentId, $data, $requireApproval) {
+        $reply = DB::transaction(function () use ($post, $request, $data, $requireApproval) {
             $lockedPost = CommunityPost::query()->lockForUpdate()->findOrFail($post->id);
+            $parentId = null;
+            if (! empty($data['parent_id'])) {
+                $parent = CommunityReply::query()
+                    ->where('post_id', $lockedPost->id)
+                    ->where('status', 'published')
+                    ->lockForUpdate()
+                    ->find($data['parent_id']);
+                if (! $parent) {
+                    throw ValidationException::withMessages(['parent_id' => __('The selected reply does not belong to this post.')]);
+                }
+                if ($this->replyDepth($parent) >= 3) {
+                    throw ValidationException::withMessages(['parent_id' => __('Reply nesting is too deep. Reply to the main thread instead.')]);
+                }
+                $parentId = $parent->id;
+            }
             $reply = CommunityReply::create([
                 'post_id' => $lockedPost->id,
                 'user_id' => $request->user()->id,

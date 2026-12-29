@@ -1,10 +1,8 @@
-/* Yazd Zaban service worker: offline shell and public page cache.
-   Positive public-cache policy: a response is cached ONLY when the server explicitly sends
-   X-Public-Cache: 1 and does not mark it private. Authenticated/personalized responses are
-   marked X-Private-Response: 1 with Cache-Control: private, no-store and are never cached.
-   Installation precaches only static assets. The homepage is fetched at runtime and cached
-   only when the server sends the public cache marker. */
-const CACHE = 'yz-shell-v4';
+/* Yazd Zaban service worker: offline document and public page cache.
+   A dynamic response is cached ONLY when the server sends X-Public-Cache: 1 and does
+   not mark it private. Authenticated/personalized responses are never cached.
+   `/offline` is a standalone static document with no CSRF token, user data or layout. */
+const CACHE = 'yz-shell-v5';
 const SHELL = ['/offline', '/css/app.css', '/js/app.js', '/manifest.webmanifest', '/icons/icon-192.png', '/fonts/Vazirmatn-Regular.woff2', '/fonts/Vazirmatn-Bold.woff2'];
 
 const PUBLIC_PAGES = new Set([
@@ -17,11 +15,16 @@ const PUBLIC_ASSET_PREFIXES = ['/css/', '/js/', '/fonts/', '/icons/'];
 const PRIVATE_PREFIXES = [
   '/admin', '/teacher', '/dashboard', '/learn', '/exercises', '/submissions', '/vocabulary',
   '/bookings', '/orders', '/profile', '/notifications', '/messages', '/my', '/payments',
-  '/auth', '/logout', '/report', '/newsletter', '/certificates',
+  '/auth', '/logout', '/report', '/newsletter', '/certificates', '/media/protected',
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
+  event.waitUntil(
+    caches.open(CACHE)
+      // Cache each static asset independently. One missing asset must not break installation.
+      .then((cache) => Promise.allSettled(SHELL.map((url) => cache.add(url))))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (event) => {
@@ -78,17 +81,21 @@ self.addEventListener('fetch', (event) => {
   if (isPrivatePath(url.pathname)) return;
 
   if (isStaticAsset(url.pathname)) {
-    event.respondWith(caches.match(req).then((cached) => cached || fetch(req).then((res) => {
-      putIfAllowed(req, res);
-      return res;
-    })));
+    event.respondWith(
+      fetch(req).then((res) => {
+        putIfAllowed(req, res);
+        return res;
+      }).catch(() => caches.match(req).then((cached) => cached || new Response('', { status: 503, statusText: 'Offline' })))
+    );
     return;
   }
 
   if (isCacheablePublicPage(url.pathname)) {
-    event.respondWith(fetch(req).then((res) => {
-      putIfAllowed(req, res);
-      return res;
-    }).catch(() => caches.match(req).then((cached) => cached || caches.match('/offline'))));
+    event.respondWith(
+      fetch(req).then((res) => {
+        putIfAllowed(req, res);
+        return res;
+      }).catch(() => caches.match(req).then((cached) => cached || caches.match('/offline')))
+    );
   }
 });

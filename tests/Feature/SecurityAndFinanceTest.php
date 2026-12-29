@@ -67,7 +67,7 @@ class SecurityAndFinanceTest extends TestCase
 
     private function payViaTestGateway(User $user, Order $order): Order
     {
-        return app(PaymentService::class)->handleCallback('test', ['Authority' => $order->authority, 'Status' => 'OK']);
+        return app(PaymentService::class)->handleCallback('test', ['Authority' => $order->authority, 'Status' => 'OK'])->order;
     }
 
     // ---------- Paid resources ----------
@@ -249,7 +249,8 @@ class SecurityAndFinanceTest extends TestCase
 
         // Callback from the older attempt still pays the order once.
         $paid = $service->handleCallback('test', ['Authority' => $firstAuthority, 'Status' => 'OK']);
-        $this->assertSame('paid', $paid->status);
+        $this->assertSame('paid', $paid->order->status);
+        $this->assertSame($firstAuthority, $paid->payment->authority);
         $this->assertSame(1, Payment::where('order_id', $order->id)->where('status', 'verified')->count());
         $this->assertSame(1, $this->student->enrollments()->where('course_id', $course->id)->count());
 
@@ -521,7 +522,8 @@ class SecurityAndFinanceTest extends TestCase
     public function test_service_worker_policy_does_not_cache_private_paths(): void
     {
         $sw = file_get_contents(public_path('sw.js'));
-        $this->assertStringContainsString('yz-shell-v4', $sw);
+        $this->assertStringContainsString('yz-shell-v5', $sw);
+        $this->assertStringContainsString('allSettled', $sw);
         $this->assertStringNotContainsString("const SHELL = ['/',", $sw);
         $this->assertStringContainsString('PRIVATE_PREFIXES', $sw);
         $this->assertStringContainsString('x-public-cache', $sw);

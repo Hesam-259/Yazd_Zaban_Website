@@ -10,7 +10,7 @@
     @if($exercise->instructions)<p class="muted">{{ $exercise->instructions }}</p>@endif
     @if($exercise->passage)<div class="card prose" style="margin-bottom:1rem;white-space:pre-line">{{ $exercise->passage }}</div>@endif
     @if($exercise->media_url)
-        <audio controls preload="none" style="width:100%;margin-bottom:1rem" src="{{ $exercise->media_url }}"></audio>
+        <audio controls preload="none" style="width:100%;margin-bottom:1rem" src="{{ protected_media_url('exercise', $exercise->id, 'media_url', $exercise->media_url) }}"></audio>
     @endif
     @if(in_array($exercise->type, ['writing', 'speaking', 'pronunciation'], true))
         <div class="card stack">
@@ -29,12 +29,12 @@
         @else
         <form method="POST" action="{{ route('exercises.submit', $exercise->slug) }}" class="stack">
             @csrf
-            @if($attempt)<input type="hidden" name="attempt_id" value="{{ $attempt->id }}">@endif
+            <input type="hidden" name="attempt_id" value="{{ $attempt->id }}">
             @forelse($questions as $question)
                 <div class="question-card">
                     <div class="q-head"><strong>{{ display_number($loop->iteration) }}. {{ $question->question }}</strong><span class="badge">{{ display_number($question->points) }} pt</span></div>
-                    @if($question->image_path)<img src="{{ $question->image_path }}" alt="" style="max-height:220px;margin-bottom:.6rem">@endif
-                    @if($question->audio_url)<audio controls preload="none" src="{{ $question->audio_url }}" style="width:100%;margin-bottom:.6rem"></audio>@endif
+                    @if($question->image_path)<img src="{{ protected_media_url('question', $question->id, 'image_path', $question->image_path) }}" alt="" style="max-height:220px;margin-bottom:.6rem">@endif
+                    @if($question->audio_url)<audio controls preload="none" src="{{ protected_media_url('question', $question->id, 'audio_url', $question->audio_url) }}" style="width:100%;margin-bottom:.6rem"></audio>@endif
                     @if(in_array($question->type, ['multiple_choice', 'true_false'], true))
                         @foreach(($question->options ?? ($question->type === 'true_false' ? ['True', 'False'] : [])) as $option)
                             <label class="option"><input type="radio" name="answers[{{ $question->id }}]" value="{{ $option }}"> <span dir="ltr">{{ $option }}</span></label>

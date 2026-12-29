@@ -8,7 +8,9 @@ use App\Models\User;
 use App\Services\AuditService;
 use App\Services\MediaService;
 use App\Services\OtpService;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use RuntimeException;
 
@@ -107,7 +109,21 @@ class ProfileController extends Controller
         }
 
         $old = $user->phone;
-        $user->update(['phone' => $newPhone]);
+        try {
+            DB::transaction(function () use ($user, $newPhone) {
+                $locked = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+                if (User::query()->where('phone', $newPhone)->where('id', '!=', $locked->id)->exists()) {
+                    throw new RuntimeException('This phone number is already registered.');
+                }
+                $locked->update(['phone' => $newPhone]);
+            });
+        } catch (QueryException|RuntimeException) {
+            // A concurrent change won the unique phone constraint. Never leak database errors.
+            $request->session()->forget('profile_phone_new');
+
+            return back()->withErrors(['phone_code' => __('This phone number is already registered.')]);
+        }
+        $user->refresh();
         $request->session()->forget('profile_phone_new');
         $request->session()->regenerate();
         AuditService::log('profile.phone.change', $user, [

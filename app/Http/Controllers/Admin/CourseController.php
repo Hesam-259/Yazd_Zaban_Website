@@ -21,6 +21,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class CourseController extends Controller
 {
@@ -136,11 +137,27 @@ class CourseController extends Controller
     public function destroyChapter(Course $course, Chapter $chapter)
     {
         abort_unless($chapter->course_id === $course->id, 404);
-        if ($this->chapterHasLearningHistory($chapter)) {
+        $blocked = DB::transaction(function () use ($course, $chapter) {
+            // Lock order: course -> chapter -> lessons, matching progress/attempt creation.
+            $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $lockedChapter = Chapter::query()->where('course_id', $lockedCourse->id)->lockForUpdate()->findOrFail($chapter->id);
+            $lessons = Lesson::query()->where('chapter_id', $lockedChapter->id)->orderBy('id')->lockForUpdate()->get();
+            $lessonIds = $lessons->pluck('id');
+            $exerciseIds = $lessonIds->isEmpty() ? collect() : Exercise::query()->whereIn('lesson_id', $lessonIds)->pluck('id');
+            $hasHistory = LessonProgress::query()->whereIn('lesson_id', $lessonIds)->exists()
+                || ExerciseAttempt::query()->whereIn('exercise_id', $exerciseIds)->exists()
+                || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists();
+            if ($hasHistory) {
+                return true;
+            }
+            AuditService::log('admin.chapters.delete', $lockedChapter);
+            $lockedChapter->delete();
+
+            return false;
+        });
+        if ($blocked) {
             return back()->withErrors(['record' => __('This chapter has learner progress or graded work and cannot be deleted.')]);
         }
-        AuditService::log('admin.chapters.delete', $chapter);
-        $chapter->delete();
 
         return back()->with('status', __('Saved.'));
     }
@@ -218,16 +235,26 @@ class CourseController extends Controller
     public function destroyLesson(Course $course, Lesson $lesson)
     {
         abort_unless($lesson->course_id === $course->id, 404);
-        $exerciseIds = Exercise::query()->where('lesson_id', $lesson->id)->pluck('id');
-        $hasHistory = LessonProgress::query()->where('lesson_id', $lesson->id)->exists()
-            || ExerciseAttempt::query()->whereIn('exercise_id', $exerciseIds)->exists()
-            || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists();
-        if ($hasHistory) {
+        $blocked = DB::transaction(function () use ($course, $lesson) {
+            // Lock order: course -> lesson, matching progress/attempt creation.
+            $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $lockedLesson = Lesson::query()->where('course_id', $lockedCourse->id)->lockForUpdate()->findOrFail($lesson->id);
+            $exerciseIds = Exercise::query()->where('lesson_id', $lockedLesson->id)->pluck('id');
+            $hasHistory = LessonProgress::query()->where('lesson_id', $lockedLesson->id)->exists()
+                || ExerciseAttempt::query()->whereIn('exercise_id', $exerciseIds)->exists()
+                || Submission::query()->whereIn('exercise_id', $exerciseIds)->exists();
+            if ($hasHistory) {
+                return true;
+            }
+            AuditService::log('admin.lessons.delete', $lockedLesson);
+            $lockedLesson->delete();
+            $lockedCourse->update(['duration_minutes' => (int) $lockedCourse->lessons()->sum('duration_minutes')]);
+
+            return false;
+        });
+        if ($blocked) {
             return back()->withErrors(['record' => __('This lesson has learner progress or graded work and cannot be deleted.')]);
         }
-        AuditService::log('admin.lessons.delete', $lesson);
-        $lesson->delete();
-        $course->update(['duration_minutes' => (int) $course->lessons()->sum('duration_minutes')]);
 
         return back()->with('status', __('Saved.'));
     }
@@ -303,13 +330,22 @@ class CourseController extends Controller
             'title' => ['required', 'string', 'max:200'],
             'type' => ['required', Rule::in(Lesson::TYPES)],
             'content' => ['nullable', 'string', 'max:100000'],
-            'media_url' => ['nullable', 'url:http,https', 'max:500'],
+            'media_url' => ['nullable', 'string', 'max:500', function ($attribute, $value, $fail) {
+                if (! is_string($value) || str_contains($value, '..') || ! preg_match('#^(https?://|/|[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$)#', $value)) {
+                    $fail('Invalid media reference.');
+                }
+            }],
             'attachment_path' => ['nullable', 'string', 'max:500', 'regex:/^(?!\/)(?!.*\.\.)[A-Za-z0-9_.\/-]+$/'],
             'duration_minutes' => ['required', 'integer', 'min:0', 'max:600'],
             'objectives' => ['nullable', 'string', 'max:2000'],
             'is_free_preview' => ['boolean'],
             'downloadable' => ['boolean'],
         ]);
+        if (in_array($data['type'], ['video', 'audio'], true) && (int) $data['duration_minutes'] <= 0) {
+            throw ValidationException::withMessages([
+                'duration_minutes' => __('Video and audio lessons need a duration greater than zero so progress has a real threshold.'),
+            ]);
+        }
 
         return $data;
     }

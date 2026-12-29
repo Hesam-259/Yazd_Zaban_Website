@@ -22,7 +22,7 @@
     <style>
         :root{--brand-primary:{{ site_setting('brand_primary', '#0f5c5c') }};--brand-accent:{{ site_setting('brand_accent', '#c05a2e') }};--brand-surface:{{ site_setting('brand_surface', '#f6efe3') }};--brand-ink:{{ site_setting('brand_ink', '#22303a') }};}
     </style>
-    <script>
+    <script nonce="{{ csp_nonce() }}">
         (function(){try{var p=localStorage.getItem('yz-theme')||'system';var d=document.documentElement;if(p==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches){d.setAttribute('data-theme','dark');}else{d.setAttribute('data-theme',p);}d.setAttribute('data-theme-pref',p);}catch(e){}})();
     </script>
     @stack('head')
@@ -59,7 +59,7 @@
                     @if(auth()->user()->isAdmin())<a class="icon-btn" href="{{ route('admin.dashboard') }}">{{ __('Admin Panel') }}</a>@endif
                     @if(auth()->user()->isTeacher())<a class="icon-btn" href="{{ route('teacher.dashboard') }}">{{ __('Teacher Panel') }}</a>@endif
                     <a class="icon-btn" href="{{ route('dashboard') }}">{{ __('Dashboard') }}</a>
-                    <form method="POST" action="{{ route('logout') }}" class="inline-form">
+                    <form method="POST" action="{{ route('logout') }}" class="inline-form" data-logout-form>
                         @csrf
                         <button class="icon-btn" type="submit">{{ __('Logout') }}</button>
                     </form>

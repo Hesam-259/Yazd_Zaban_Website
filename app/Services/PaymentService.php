@@ -15,12 +15,20 @@ use App\Models\Payment;
 use App\Models\Referral;
 use App\Models\Refund;
 use App\Models\User;
+use App\Services\Payment\CallbackResult;
 use App\Services\Payment\PaymentManager;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
+/**
+ * Global lock order used by payment, booking, enrollment and certificate code:
+ * user rows -> catalog/schedule item rows -> orders -> payments (ascending id)
+ * -> refunds/coupons/reservations -> booking holds -> enrollments/cycles
+ * -> progress/attempts/certificates.
+ * External gateway calls run outside database transactions and row locks.
+ */
 class PaymentService
 {
     public function __construct(
@@ -77,13 +85,31 @@ class PaymentService
         return $coupon;
     }
 
+    /**
+     * Lock user -> item -> order rows in the global order. Must be called inside a transaction.
+     *
+     * @return array{0:Order, 1:?Model}
+     */
+    private function lockOrderContext(int $orderId): array
+    {
+        $snapshot = Order::query()->findOrFail($orderId);
+        User::query()->whereKey($snapshot->user_id)->lockForUpdate()->first();
+        $item = null;
+        $type = (string) $snapshot->orderable_type;
+        if (in_array($type, [Course::class, DiscussionSession::class, ClassSlot::class], true)) {
+            $item = $type::query()->lockForUpdate()->find($snapshot->orderable_id);
+        }
+        $order = Order::query()->lockForUpdate()->findOrFail($orderId);
+
+        return [$order, $item];
+    }
+
     public function createOrder(User $user, Model $item, ?string $couponCode = null): Order
     {
         $ttl = max(5, (int) site_setting('order_payment_ttl_minutes', config('yazd.public_defaults.order_payment_ttl_minutes', 30)));
 
         return DB::transaction(function () use ($user, $item, $couponCode, $ttl) {
-            // Serialize checkout per user, then lock the item, so repeated clicks and tabs
-            // cannot create multiple payable orders for the same entitlement.
+            // Lock order: user -> item -> coupon.
             User::query()->whereKey($user->id)->lockForUpdate()->first();
             $lockedItem = $item->newQuery()->lockForUpdate()->find($item->getKey());
             if (! $lockedItem || ! $this->itemIsAvailable($lockedItem)) {
@@ -180,7 +206,6 @@ class PaymentService
         return false;
     }
 
-    /** Link the pending booking/registration hold to the order that pays for it. */
     private function attachBooking(Order $order): void
     {
         if ($order->orderable instanceof DiscussionSession) {
@@ -203,7 +228,7 @@ class PaymentService
         $ttl = max(5, (int) site_setting('order_payment_ttl_minutes', config('yazd.public_defaults.order_payment_ttl_minutes', 30)));
 
         $prepared = DB::transaction(function () use ($order, $ttl) {
-            $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+            [$locked] = $this->lockOrderContext($order->id);
 
             if (in_array($locked->status, ['paid', 'partially_refunded', 'refunded'], true)) {
                 throw new PaymentException(__('payment.already_paid'));
@@ -213,13 +238,12 @@ class PaymentService
             }
             if ($locked->expires_at && $locked->expires_at->isPast()) {
                 $locked->update(['status' => 'expired']);
-                Payment::query()->where('order_id', $locked->id)->whereIn('status', ['initializing', 'initiated'])->update(['status' => 'expired']);
+                $this->expireStaleAttempts($locked);
                 $this->releaseReservations($locked);
 
                 return ['expired' => true, 'order' => $locked->refresh()];
             }
 
-            // Zero-value orders (for example after a 100% coupon) never touch the gateway.
             if ((int) $locked->total_amount <= 0) {
                 return ['zero' => true, 'order' => $locked];
             }
@@ -229,17 +253,12 @@ class PaymentService
                 throw new PaymentException(__('payment.not_configured'));
             }
 
-            // Expire stale attempts, then reject a new attempt while another one is active.
-            Payment::query()->where('order_id', $locked->id)
-                ->whereIn('status', ['initializing', 'initiated'])
-                ->whereNotNull('expires_at')
-                ->where('expires_at', '<', now())
-                ->update(['status' => 'expired']);
+            $this->expireStaleAttempts($locked);
 
+            // A verifying attempt stays active: it may already be paid. Recovery handles it.
             $active = Payment::query()
                 ->where('order_id', $locked->id)
                 ->whereIn('status', ['initializing', 'initiated', 'verifying'])
-                ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()))
                 ->exists();
             if ($active) {
                 throw new PaymentException(__('A payment for this order is already in progress.'));
@@ -280,8 +299,8 @@ class PaymentService
         }
 
         $finished = DB::transaction(function () use ($order, $paymentId, $init, $ttl) {
+            [$locked] = $this->lockOrderContext($order->id);
             $payment = Payment::query()->lockForUpdate()->find($paymentId);
-            $locked = Order::query()->lockForUpdate()->find($order->id);
             if (! $payment || ! $locked || $payment->status !== 'initializing' || $locked->status !== 'pending'
                 || ($locked->expires_at && $locked->expires_at->isPast())) {
                 if ($payment && $payment->status === 'initializing') {
@@ -315,15 +334,34 @@ class PaymentService
         return $finished;
     }
 
+    private function expireStaleAttempts(Order $order): void
+    {
+        $payments = Payment::query()
+            ->where('order_id', $order->id)
+            ->whereIn('status', ['initializing', 'initiated'])
+            ->whereNotNull('expires_at')
+            ->where('expires_at', '<', now())
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+        foreach ($payments as $payment) {
+            $payment->update(['status' => 'expired']);
+        }
+    }
+
     private function failInitialization(int $paymentId, string $reason): void
     {
         $order = DB::transaction(function () use ($paymentId, $reason) {
+            $snapshot = Payment::query()->find($paymentId);
+            if (! $snapshot) {
+                return null;
+            }
+            [$order] = $this->lockOrderContext($snapshot->order_id);
             $payment = Payment::query()->lockForUpdate()->find($paymentId);
             if (! $payment || ! in_array($payment->status, ['initializing', 'initiated'], true)) {
                 return null;
             }
             $payment->update(['status' => 'failed', 'payload' => ['init_error' => $reason]]);
-            $order = Order::query()->lockForUpdate()->find($payment->order_id);
             if ($order && $order->status === 'pending') {
                 $order->update(['status' => 'failed']);
                 $this->releaseReservations($order);
@@ -337,11 +375,10 @@ class PaymentService
         }
     }
 
-    /** Mark a zero-total order as paid without creating a fake gateway payment record. */
     public function completeZeroValueOrder(Order $order): Order
     {
         $outcome = DB::transaction(function () use ($order) {
-            $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+            [$locked] = $this->lockOrderContext($order->id);
             if ($locked->status === 'paid') {
                 return ['order' => $locked, 'changed' => false];
             }
@@ -382,13 +419,7 @@ class PaymentService
         return $order;
     }
 
-    /**
-     * Handle a gateway callback safely:
-     * 1) claim the attempt in a short transaction;
-     * 2) verify with the provider outside row locks;
-     * 3) finalize in a transaction after re-checking all entitlements.
-     */
-    public function handleCallback(string $gatewayName, array $callback): Order
+    public function handleCallback(string $gatewayName, array $callback): CallbackResult
     {
         $gateway = $this->gateways->gateway($gatewayName);
         $authority = (string) ($callback['Authority'] ?? $callback['authority'] ?? '');
@@ -401,9 +432,12 @@ class PaymentService
             throw new PaymentException(__('payment.invalid_callback'));
         }
 
-        $claim = DB::transaction(function () use ($payment, $gatewayName, $authority) {
+        $lease = max(30, (int) config('yazd.payment.verification_lease_seconds', 120));
+        $maxAttempts = max(1, (int) config('yazd.payment.verification_max_attempts', 5));
+
+        $claim = DB::transaction(function () use ($payment, $gatewayName, $authority, $callback, $lease, $maxAttempts) {
+            [$order] = $this->lockOrderContext($payment->order_id);
             $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
-            $order = Order::query()->lockForUpdate()->findOrFail($locked->order_id);
 
             if ($locked->gateway !== $gatewayName || ! hash_equals((string) $locked->authority, $authority)) {
                 throw new PaymentException(__('payment.invalid_callback'));
@@ -411,57 +445,265 @@ class PaymentService
             if ((int) $locked->amount !== (int) $order->total_amount) {
                 throw new PaymentException(__('payment.invalid_callback'));
             }
-            if ($locked->status === 'verified' || ($locked->status === 'reconciliation_required' && $locked->verified_at)) {
-                return ['done' => true, 'order' => $order, 'payment_id' => $locked->id];
+            if ($locked->status === 'verified'
+                || ($locked->status === 'reconciliation_required' && ($locked->verified_at || ($locked->payload['reason'] ?? null) === 'verification_retries_exhausted'))) {
+                return ['done' => true, 'order' => $order, 'payment' => $locked];
             }
-            if ($locked->status === 'verifying' && $locked->updated_at && $locked->updated_at->gt(now()->subMinutes(2))) {
-                return ['done' => true, 'order' => $order, 'payment_id' => $locked->id];
+
+            $now = now();
+            if ($locked->status === 'verifying') {
+                if (($locked->verification_lease_expires_at && $locked->verification_lease_expires_at->isFuture())
+                    || ($locked->verification_next_attempt_at && $locked->verification_next_attempt_at->isFuture())) {
+                    return ['busy' => true, 'order' => $order, 'payment' => $locked];
+                }
+                if ((int) $locked->verification_attempts >= $maxAttempts) {
+                    $payload = ($locked->payload ?? []) + ['reason' => 'verification_retries_exhausted'];
+                    $locked->update([
+                        'status' => 'reconciliation_required',
+                        'payload' => $payload,
+                        'verification_lease_expires_at' => null,
+                        'verification_next_attempt_at' => null,
+                    ]);
+
+                    return ['exhausted' => true, 'order' => $order->refresh(), 'payment' => $locked->refresh()];
+                }
+                $previous = $locked->payload['previous_status'] ?? 'verifying';
+                $payload = array_merge($locked->payload ?? [], ['verification_callback' => $callback, 'previous_status' => $previous]);
+                $locked->update([
+                    'payload' => $payload,
+                    'verification_attempts' => (int) $locked->verification_attempts + 1,
+                    'verification_started_at' => $now,
+                    'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
+                    'verification_next_attempt_at' => null,
+                ]);
+
+                return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'previous' => $previous];
             }
 
             $previous = $locked->status;
-            $locked->update(['status' => 'verifying']);
+            $payload = array_merge($locked->payload ?? [], ['verification_callback' => $callback, 'previous_status' => $previous]);
+            $locked->update([
+                'status' => 'verifying',
+                'payload' => $payload,
+                'verification_started_at' => $now,
+                'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
+                'verification_next_attempt_at' => null,
+                'verification_attempts' => (int) $locked->verification_attempts + 1,
+            ]);
 
-            return ['proceed' => true, 'order' => $order, 'payment_id' => $locked->id, 'previous' => $previous];
+            return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'previous' => $previous];
         });
 
         if (! empty($claim['done'])) {
-            return $claim['order']->refresh();
+            return new CallbackResult($claim['order']->refresh(), $claim['payment']->refresh(), 'done');
+        }
+        if (! empty($claim['busy'])) {
+            return new CallbackResult($claim['order']->refresh(), $claim['payment']->refresh(), 'verifying');
+        }
+        if (! empty($claim['exhausted'])) {
+            $this->notifyAdmins(
+                __('Payment needs review'),
+                __('A payment verification for order :order exhausted its retries and needs manual review.', ['order' => $claim['order']->id]),
+                route('admin.orders.show', $claim['order']),
+            );
+
+            return new CallbackResult($claim['order'], $claim['payment'], 'reconciliation');
         }
 
-        $paymentId = $claim['payment_id'];
-        $order = $claim['order'];
+        $outcome = $this->verifyAndFinalize($gateway, $gatewayName, $claim['payment'], $claim['order'], $callback, $authority);
+        if (! empty($outcome['promote'])) {
+            $order = Order::query()->find($outcome['order']->id);
+            if ($order) {
+                $this->bookings->promoteWaitlistForOrder($order);
+            }
+        }
+        if (! empty($outcome['notify_user'])) {
+            $order = $outcome['order'];
+            app(NotificationService::class)->send($order->user, __('notifications.payment_success_title'), __('notifications.payment_success_body', ['order' => $order->id]), route('dashboard'));
+        }
+        if (! empty($outcome['notify_admin'])) {
+            $order = $outcome['order'];
+            $this->notifyAdmins(
+                __('Payment needs review'),
+                __('A verified payment for order :order needs manual review (:reason). Do not deliver the item until it is checked.', ['order' => $order->id, 'reason' => $outcome['reason'] ?? '']),
+                route('admin.orders.show', $order),
+            );
+        }
 
-        try {
-            $result = $gateway->verify($order, $callback, $authority);
-        } catch (Throwable $e) {
-            DB::transaction(function () use ($paymentId, $claim, $e) {
-                $locked = Payment::query()->lockForUpdate()->find($paymentId);
-                if ($locked && $locked->status === 'verifying') {
-                    $locked->update(['status' => $claim['previous'], 'payload' => ['verify_error' => $e->getMessage()]]);
+        return new CallbackResult($outcome['order'], $outcome['payment'], $outcome['state'] ?? 'finalized');
+    }
+
+    /**
+     * Retry stale or abandoned verifying attempts. Idempotent and bounded.
+     *
+     * @return int number of attempts processed
+     */
+    public function recoverStaleVerifications(int $limit = 50): int
+    {
+        $lease = max(30, (int) config('yazd.payment.verification_lease_seconds', 120));
+        $maxAttempts = max(1, (int) config('yazd.payment.verification_max_attempts', 5));
+        $candidates = Payment::query()
+            ->where('status', 'verifying')
+            ->where(function ($q) {
+                $q->whereNull('verification_lease_expires_at')->orWhere('verification_lease_expires_at', '<=', now());
+            })
+            ->where(function ($q) {
+                $q->whereNull('verification_next_attempt_at')->orWhere('verification_next_attempt_at', '<=', now());
+            })
+            ->orderBy('id')
+            ->limit($limit)
+            ->get();
+
+        $processed = 0;
+        foreach ($candidates as $candidate) {
+            $claim = DB::transaction(function () use ($candidate, $lease, $maxAttempts) {
+                $snapshot = Payment::query()->find($candidate->id);
+                if (! $snapshot) {
+                    return null;
                 }
+                [$order] = $this->lockOrderContext($snapshot->order_id);
+                $locked = Payment::query()->lockForUpdate()->findOrFail($candidate->id);
+                $now = now();
+                if ($locked->status !== 'verifying') {
+                    return null;
+                }
+                if (($locked->verification_lease_expires_at && $locked->verification_lease_expires_at->isFuture())
+                    || ($locked->verification_next_attempt_at && $locked->verification_next_attempt_at->isFuture())) {
+                    return null;
+                }
+                if ((int) $locked->verification_attempts >= $maxAttempts) {
+                    $payload = ($locked->payload ?? []) + ['reason' => 'verification_retries_exhausted'];
+                    $locked->update([
+                        'status' => 'reconciliation_required',
+                        'payload' => $payload,
+                        'verification_lease_expires_at' => null,
+                        'verification_next_attempt_at' => null,
+                    ]);
+
+                    return ['exhausted' => true, 'order' => $order->refresh(), 'payment' => $locked->refresh()];
+                }
+                $callback = $locked->payload['verification_callback'] ?? ['Authority' => (string) $locked->authority, 'Status' => 'OK'];
+                if (! is_array($callback)) {
+                    $callback = ['Authority' => (string) $locked->authority, 'Status' => 'OK'];
+                }
+                $locked->update([
+                    'verification_attempts' => (int) $locked->verification_attempts + 1,
+                    'verification_started_at' => $now,
+                    'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
+                    'verification_next_attempt_at' => null,
+                    'payload' => array_merge($locked->payload ?? [], ['verification_callback' => $callback]),
+                ]);
+
+                return ['proceed' => true, 'order' => $order, 'payment' => $locked, 'callback' => $callback];
             });
+
+            if (! $claim) {
+                continue;
+            }
+            if (! empty($claim['exhausted'])) {
+                $processed++;
+                $this->notifyAdmins(
+                    __('Payment needs review'),
+                    __('A payment verification for order :order exhausted its retries and needs manual review.', ['order' => $claim['order']->id]),
+                    route('admin.orders.show', $claim['order']),
+                );
+
+                continue;
+            }
+
+            try {
+                $gateway = $this->gateways->gateway($claim['payment']->gateway);
+            } catch (Throwable $e) {
+                Log::error('payment.recovery_gateway_error', ['payment_id' => $claim['payment']->id, 'error' => $e->getMessage()]);
+                $this->deferRetry($claim['payment']->id, 'gateway_error');
+
+                continue;
+            }
+
+            $processed++;
+            try {
+                $outcome = $this->verifyAndFinalize($gateway, $claim['payment']->gateway, $claim['payment'], $claim['order'], $claim['callback'], (string) $claim['payment']->authority);
+            } catch (Throwable $e) {
+                Log::warning('payment.recovery_verify_failed', ['payment_id' => $claim['payment']->id, 'error' => $e->getMessage()]);
+
+                continue;
+            }
+            if (! empty($outcome['promote'])) {
+                $fresh = Order::query()->find($outcome['order']->id);
+                if ($fresh) {
+                    $this->bookings->promoteWaitlistForOrder($fresh);
+                }
+            }
+            if (! empty($outcome['notify_user'])) {
+                app(NotificationService::class)->send($outcome['order']->user, __('notifications.payment_success_title'), __('notifications.payment_success_body', ['order' => $outcome['order']->id]), route('dashboard'));
+            }
+            if (! empty($outcome['notify_admin'])) {
+                $this->notifyAdmins(
+                    __('Payment needs review'),
+                    __('A verified payment for order :order needs manual review (:reason). Do not deliver the item until it is checked.', ['order' => $outcome['order']->id, 'reason' => $outcome['reason'] ?? '']),
+                    route('admin.orders.show', $outcome['order']),
+                );
+            }
+        }
+
+        return $processed;
+    }
+
+    private function deferRetry(int $paymentId, string $reason): void
+    {
+        DB::transaction(function () use ($paymentId, $reason) {
+            $snapshot = Payment::query()->find($paymentId);
+            if (! $snapshot) {
+                return;
+            }
+            [$order] = $this->lockOrderContext($snapshot->order_id);
+            $locked = Payment::query()->lockForUpdate()->find($paymentId);
+            if (! $locked || $locked->status !== 'verifying') {
+                return;
+            }
+            $delay = max(5, (int) config('yazd.payment.verification_retry_delay_seconds', 30));
+            $payload = ($locked->payload ?? []) + ['verify_error' => $reason];
+            $locked->update([
+                'payload' => $payload,
+                'verification_lease_expires_at' => now(),
+                'verification_next_attempt_at' => now()->addSeconds($delay),
+            ]);
+        });
+    }
+
+    /** Verify with the provider outside locks, then finalize inside one ordered transaction. */
+    private function verifyAndFinalize($gateway, string $gatewayName, Payment $claimed, Order $claimedOrder, array $callback, string $authority): array
+    {
+        try {
+            $result = $gateway->verify($claimedOrder, $callback, $authority);
+        } catch (Throwable $e) {
+            $this->deferRetry($claimed->id, $e->getMessage());
             throw new PaymentException(__('payment.verify_failed'));
         }
 
-        $outcome = DB::transaction(function () use ($paymentId, $result, $callback) {
-            $payment = Payment::query()->lockForUpdate()->findOrFail($paymentId);
-            $order = Order::query()->lockForUpdate()->findOrFail($payment->order_id);
+        return DB::transaction(function () use ($claimed, $result, $callback) {
+            [$order] = $this->lockOrderContext($claimed->order_id);
+            $payment = Payment::query()->lockForUpdate()->findOrFail($claimed->id);
 
             if ($payment->status === 'verified' || ($payment->status === 'reconciliation_required' && $payment->verified_at)) {
-                return ['order' => $order, 'notify_user' => false, 'promote' => false];
+                return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => false, 'notify_admin' => false, 'state' => 'done'];
             }
 
             if (! $result->success) {
                 if ($payment->status !== 'verifying') {
-                    return ['order' => $order, 'notify_user' => false, 'promote' => false];
+                    return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => false, 'notify_admin' => false, 'state' => 'noop'];
                 }
-                $payment->update(['status' => 'failed', 'payload' => $result->raw ?: ['callback' => $callback]]);
+                $payment->update([
+                    'status' => 'failed',
+                    'payload' => ['result' => $result->raw ?: ['callback' => $callback]],
+                    'verification_lease_expires_at' => null,
+                    'verification_next_attempt_at' => null,
+                ]);
 
                 $otherActive = Payment::query()
                     ->where('order_id', $order->id)
                     ->where('id', '!=', $payment->id)
                     ->whereIn('status', ['initializing', 'initiated', 'verifying'])
-                    ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()))
                     ->exists();
 
                 $promote = false;
@@ -472,26 +714,25 @@ class PaymentService
                     $promote = true;
                 }
 
-                return ['order' => $order->refresh(), 'notify_user' => false, 'promote' => $promote];
+                return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => $promote, 'notify_admin' => false, 'state' => 'failed'];
             }
 
-            // Verification may have finished after a concurrent cancel/expire changed the
-            // attempt state. A successful gateway result must still be stored as evidence.
             if ($payment->status !== 'verifying') {
-                $changedTo = (string) $payment->status;
+                $previous = (string) $payment->status;
                 $payment->update([
                     'status' => 'reconciliation_required',
                     'reference_id' => $result->reference,
                     'verified_at' => now(),
-                    'payload' => ['result' => $result->raw, 'reason' => 'state_changed_during_verification', 'previous_status' => $changedTo],
+                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => 'state_changed_during_verification', 'previous_status' => $previous],
+                    'verification_lease_expires_at' => null,
+                    'verification_next_attempt_at' => null,
                 ]);
                 Log::warning('payment.reconciliation_required', ['order_id' => $order->id, 'payment_id' => $payment->id, 'reason' => 'state_changed_during_verification']);
 
-                return ['order' => $order->refresh(), 'notify_user' => false, 'notify_admin' => true, 'promote' => true, 'reason' => 'state_changed_during_verification'];
+                return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => true, 'notify_admin' => true, 'reason' => 'state_changed_during_verification', 'state' => 'reconciliation'];
             }
 
             $eligibility = $this->evaluateActivation($order);
-
             if (! $eligibility['ok']) {
                 $expired = $order->status === 'pending' && $order->expires_at && $order->expires_at->isPast();
                 if ($order->status === 'pending') {
@@ -504,35 +745,41 @@ class PaymentService
                     'status' => 'reconciliation_required',
                     'reference_id' => $result->reference,
                     'verified_at' => now(),
-                    'payload' => ['result' => $result->raw, 'reason' => $eligibility['reason'], 'late_callback' => true],
+                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => $eligibility['reason'], 'late_callback' => true],
+                    'verification_lease_expires_at' => null,
+                    'verification_next_attempt_at' => null,
                 ]);
                 Log::warning('payment.reconciliation_required', ['order_id' => $order->id, 'payment_id' => $payment->id, 'reason' => $eligibility['reason']]);
 
-                return ['order' => $order->refresh(), 'notify_user' => false, 'notify_admin' => true, 'promote' => true, 'reason' => $eligibility['reason']];
+                return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => true, 'notify_admin' => true, 'reason' => $eligibility['reason'], 'state' => 'reconciliation'];
             }
 
             try {
-                DB::transaction(function () use ($payment, $order, $result) {
+                DB::transaction(function () use ($payment, $order, $result, $callback) {
                     $payment->update([
                         'status' => 'verified',
                         'reference_id' => $result->reference,
-                        'payload' => $result->raw,
+                        'payload' => ['result' => $result->raw, 'callback' => $callback],
                         'verified_at' => now(),
+                        'verification_lease_expires_at' => null,
+                        'verification_next_attempt_at' => null,
                     ]);
                     $order->update(['status' => 'paid', 'reference' => $result->reference, 'paid_at' => now()]);
                     $this->consumeCoupon($order);
                     $this->activate($order);
                 });
 
-                return ['order' => $order->refresh(), 'notify_user' => true, 'promote' => false];
+                return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => true, 'promote' => false, 'notify_admin' => false, 'state' => 'paid'];
             } catch (Throwable $e) {
-                // Nested transaction rolled back entitlement changes. Keep the money evidence.
+                $payment->refresh();
                 $order->refresh();
                 $payment->update([
                     'status' => 'reconciliation_required',
                     'reference_id' => $result->reference,
                     'verified_at' => now(),
-                    'payload' => ['result' => $result->raw, 'reason' => 'activation_failed', 'error' => $e->getMessage()],
+                    'payload' => ['result' => $result->raw, 'callback' => $callback, 'reason' => 'activation_failed', 'error' => $e->getMessage()],
+                    'verification_lease_expires_at' => null,
+                    'verification_next_attempt_at' => null,
                 ]);
                 if ($order->status === 'pending') {
                     $order->update(['status' => 'cancelled']);
@@ -540,33 +787,15 @@ class PaymentService
                 }
                 Log::error('payment.activation_failed_after_verify', ['order_id' => $order->id, 'payment_id' => $payment->id, 'error' => $e->getMessage()]);
 
-                return ['order' => $order->refresh(), 'notify_user' => false, 'notify_admin' => true, 'promote' => true, 'reason' => 'activation_failed'];
+                return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => true, 'notify_admin' => true, 'reason' => 'activation_failed', 'state' => 'reconciliation'];
             }
         });
-
-        $order = $outcome['order'];
-        if (! empty($outcome['promote'])) {
-            $this->bookings->promoteWaitlistForOrder($order);
-        }
-        if (! empty($outcome['notify_user'])) {
-            app(NotificationService::class)->send($order->user, __('notifications.payment_success_title'), __('notifications.payment_success_body', ['order' => $order->id]), route('dashboard'));
-        }
-        if (! empty($outcome['notify_admin'])) {
-            $this->notifyAdmins(
-                __('Payment needs review'),
-                __('A verified payment for order :order needs manual review (:reason). Do not deliver the item until it is checked.', ['order' => $order->id, 'reason' => $outcome['reason'] ?? '']),
-                route('admin.orders.show', $order),
-            );
-        }
-
-        return $order;
     }
 
-    /** Cancel an unpaid order and invalidate every open payment attempt. Idempotent. */
     public function cancelOrder(Order $order, string $reason = 'cancelled'): Order
     {
         $result = DB::transaction(function () use ($order, $reason) {
-            $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+            [$locked] = $this->lockOrderContext($order->id);
             if (in_array($locked->status, ['paid', 'partially_refunded', 'refunded'], true)) {
                 throw new PaymentException(__('Paid orders cannot be cancelled.'));
             }
@@ -574,11 +803,16 @@ class PaymentService
                 return ['order' => $locked, 'changed' => false];
             }
             $locked->update(['status' => 'cancelled']);
-            // Do not cancel a payment that is currently being verified with the gateway.
-            // Its callback must be able to store the gateway result (or reconciliation).
-            Payment::query()->where('order_id', $locked->id)
+            // Never cancel a payment that may be verifying; its callback/recovery stores evidence.
+            $payments = Payment::query()
+                ->where('order_id', $locked->id)
                 ->whereIn('status', ['initializing', 'initiated'])
-                ->update(['status' => 'cancelled']);
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            foreach ($payments as $payment) {
+                $payment->update(['status' => 'cancelled']);
+            }
             $this->releaseReservations($locked);
 
             return ['order' => $locked->refresh(), 'changed' => true, 'reason' => $reason];
@@ -592,7 +826,6 @@ class PaymentService
         return $result['order'];
     }
 
-    /** Evaluate whether the order can still grant its entitlement. Locks the item and hold rows. */
     private function evaluateActivation(Order $order): array
     {
         if ($order->status !== 'pending') {
@@ -658,7 +891,6 @@ class PaymentService
         return ['ok' => false, 'reason' => 'unknown_item'];
     }
 
-    /** Grant the paid entitlement after server-side verification. Never creates a cancelled hold. */
     public function activate(Order $order): void
     {
         $item = $order->orderable()->lockForUpdate()->first();
@@ -671,7 +903,7 @@ class PaymentService
             if (! $item->isPublished()) {
                 throw new PaymentException(__('The course is not available.'));
             }
-            $this->enrollments->enroll($user, $item, 'purchase');
+            $this->enrollments->enroll($user, $item, 'purchase', $order->id);
             $this->completeReferral($user);
         } elseif ($item instanceof DiscussionSession) {
             $registration = DiscussionRegistration::query()
@@ -704,7 +936,6 @@ class PaymentService
         }
     }
 
-    /** Move coupon capacity from reservation to final usage after successful payment. */
     public function consumeCoupon(Order $order): void
     {
         $reservation = CouponReservation::query()->where('order_id', $order->id)->lockForUpdate()->first();
@@ -717,7 +948,6 @@ class PaymentService
         }
     }
 
-    /** Release seat holds and coupon reservations for a failed, expired or cancelled order. */
     public function releaseReservations(Order $order): void
     {
         CouponReservation::query()->where('order_id', $order->id)->whereNull('consumed_at')->whereNull('released_at')
@@ -726,7 +956,6 @@ class PaymentService
         $this->bookings->releaseOrderHold($order);
     }
 
-    /** Expire stale pending orders, release their holds and coupon reservations. Idempotent. */
     public function expirePendingOrders(): int
     {
         $count = 0;
@@ -739,33 +968,39 @@ class PaymentService
 
         foreach ($orders as $order) {
             $changed = DB::transaction(function () use ($order) {
-                $locked = Order::query()->lockForUpdate()->find($order->id);
+                [$locked] = $this->lockOrderContext($order->id);
                 if (! $locked || $locked->status !== 'pending' || ! $locked->expires_at || $locked->expires_at->isFuture()) {
                     return false;
                 }
                 $locked->update(['status' => 'expired']);
-                Payment::query()->where('order_id', $locked->id)->whereIn('status', ['initializing', 'initiated'])->update(['status' => 'expired']);
+                $this->expireStaleAttempts($locked);
                 $this->releaseReservations($locked);
-                $this->bookings->promoteWaitlistForOrder($locked);
 
                 return true;
             });
             if ($changed) {
                 $count++;
                 Log::info('order.expired', ['order_id' => $order->id]);
+                $fresh = Order::query()->find($order->id);
+                if ($fresh) {
+                    $this->bookings->promoteWaitlistForOrder($fresh);
+                }
             }
         }
 
-        Payment::query()->where('status', 'initiated')->whereNotNull('expires_at')->where('expires_at', '<', now())->update(['status' => 'expired']);
+        // Recovery handles verifying attempts; only non-verifying unpaid attempts expire here.
+        $stale = Payment::query()->whereIn('status', ['initializing', 'initiated'])->whereNotNull('expires_at')->where('expires_at', '<', now())->orderBy('id')->limit(200)->get();
+        foreach ($stale as $payment) {
+            Payment::query()->whereKey($payment->id)->whereIn('status', ['initializing', 'initiated'])->update(['status' => 'expired']);
+        }
 
         return $count;
     }
 
-    /** Create a refund request. Amount and status are validated by the caller. */
     public function requestRefund(Order $order, int $amount, string $reason, ?User $requester = null, ?User $processor = null): Refund
     {
         return DB::transaction(function () use ($order, $amount, $reason, $requester, $processor) {
-            $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+            [$locked] = $this->lockOrderContext($order->id);
             if (! in_array($locked->status, ['paid', 'partially_refunded'], true)) {
                 throw new PaymentException(__('Only paid orders can be refunded.'));
             }
@@ -788,10 +1023,6 @@ class PaymentService
         });
     }
 
-    /**
-     * Update a refund state with a strict state machine. Money is returned manually in the
-     * gateway panel; only "processed" updates the order/enrollment and notifies the user.
-     */
     public function updateRefund(Refund $refund, string $status, ?User $processor = null): Refund
     {
         if (! in_array($status, Refund::STATUSES, true)) {
@@ -799,8 +1030,9 @@ class PaymentService
         }
 
         $result = DB::transaction(function () use ($refund, $status, $processor) {
-            $refund = Refund::query()->lockForUpdate()->findOrFail($refund->id);
-            $order = Order::query()->lockForUpdate()->findOrFail($refund->order_id);
+            $snapshot = Refund::query()->findOrFail($refund->id);
+            [$order] = $this->lockOrderContext($snapshot->order_id);
+            $refund = Refund::query()->lockForUpdate()->findOrFail($snapshot->id);
 
             if ($refund->status === $status) {
                 return ['refund' => $refund, 'order' => $order, 'notify' => false, 'changed' => false];
@@ -838,26 +1070,29 @@ class PaymentService
                 $order->update(['status' => $full ? 'refunded' : 'partially_refunded']);
 
                 if ($full) {
-                    foreach ($order->orderable ? [$order->orderable] : [] as $item) {
-                        if ($item instanceof Course) {
-                            $this->enrollments->revoke($order->user, $item);
-                        } elseif ($item instanceof ClassSlot) {
-                            ClassBooking::query()->where('class_slot_id', $item->id)->where('user_id', $order->user_id)
-                                ->update(['status' => 'cancelled', 'cancelled_at' => now()]);
-                        } elseif ($item instanceof DiscussionSession) {
-                            DiscussionRegistration::query()->where('discussion_session_id', $item->id)->where('user_id', $order->user_id)
-                                ->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+                    $item = $order->orderable()->lockForUpdate()->first();
+                    if ($item instanceof Course) {
+                        $this->enrollments->revoke($order->user, $item);
+                    } elseif ($item instanceof ClassSlot) {
+                        $bookings = ClassBooking::query()->where('class_slot_id', $item->id)->where('user_id', $order->user_id)->lockForUpdate()->get();
+                        foreach ($bookings as $booking) {
+                            $booking->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+                        }
+                    } elseif ($item instanceof DiscussionSession) {
+                        $regs = DiscussionRegistration::query()->where('discussion_session_id', $item->id)->where('user_id', $order->user_id)->lockForUpdate()->get();
+                        foreach ($regs as $reg) {
+                            $reg->update(['status' => 'cancelled', 'cancelled_at' => now()]);
                         }
                     }
-                    if ($order->orderable instanceof ClassSlot || $order->orderable instanceof DiscussionSession) {
-                        app(BookingService::class)->promoteWaitlist($order->orderable);
+                    if ($item instanceof ClassSlot || $item instanceof DiscussionSession) {
+                        app(BookingService::class)->promoteWaitlist($item);
                     }
                 }
 
                 return ['refund' => $refund->refresh(), 'order' => $order->refresh(), 'notify' => true, 'changed' => true];
             }
 
-            return ['refund' => $refund->refresh(), 'order' => $order, 'notify' => false, 'changed' => true];
+            return ['refund' => $refund->refresh(), 'order' => $order->refresh(), 'notify' => false, 'changed' => true];
         });
 
         if (! empty($result['changed']) && $result['refund']->status === 'processed') {

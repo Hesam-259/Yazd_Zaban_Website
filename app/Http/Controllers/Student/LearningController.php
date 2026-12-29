@@ -29,7 +29,10 @@ class LearningController extends Controller
         $this->ensureCourseVisible($request, $course);
         abort_unless($this->enrollments->hasAccess($request->user(), $course), 403);
         $course->load(['chapters.lessons', 'lessons', 'teacher']);
-        $progressMap = LessonProgress::query()->where('user_id', $request->user()->id)->where('course_id', $course->id)->get()->keyBy('lesson_id');
+        $cycleId = $this->enrollments->activeCycle($request->user(), $course)?->id;
+        $progressQuery = LessonProgress::query()->where('user_id', $request->user()->id)->where('course_id', $course->id);
+        $cycleId ? $progressQuery->where('cycle_id', $cycleId) : $progressQuery->whereNull('cycle_id');
+        $progressMap = $progressQuery->get()->keyBy('lesson_id');
 
         return view('student.course', [
             'course' => $course,
@@ -51,8 +54,13 @@ class LearningController extends Controller
 
         $ordered = $course->lessons()->get();
         $index = $ordered->search(fn ($l) => $l->id === $lesson->id);
-        $progress = LessonProgress::query()->where('user_id', $request->user()->id)->where('lesson_id', $lesson->id)->first();
-        $completedIds = LessonProgress::query()->where('user_id', $request->user()->id)->where('course_id', $course->id)->whereNotNull('completed_at')->pluck('lesson_id')->all();
+        $cycleId = $this->enrollments->activeCycle($request->user(), $course)?->id;
+        $progressQuery = LessonProgress::query()->where('user_id', $request->user()->id)->where('lesson_id', $lesson->id);
+        $cycleId ? $progressQuery->where('cycle_id', $cycleId) : $progressQuery->whereNull('cycle_id');
+        $progress = $progressQuery->first();
+        $completedQuery = LessonProgress::query()->where('user_id', $request->user()->id)->where('course_id', $course->id)->whereNotNull('completed_at');
+        $cycleId ? $completedQuery->where('cycle_id', $cycleId) : $completedQuery->whereNull('cycle_id');
+        $completedIds = $completedQuery->pluck('lesson_id')->all();
 
         return view('student.lesson', [
             'course' => $course,
@@ -90,7 +98,7 @@ class LearningController extends Controller
             (bool) ($data['complete'] ?? false),
         );
         $summary = $this->enrollments->progressSummary($request->user(), $course);
-        $enrollment = $this->enrollments->enrollmentFor($request->user(), $course);
+        $enrollment = $this->enrollments->activeEnrollment($request->user(), $course);
 
         if ($request->expectsJson() || $request->ajax()) {
             return response()->json([

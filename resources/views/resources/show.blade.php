@@ -11,7 +11,7 @@
             @if($resource->summary)<p class="muted" style="font-size:1.05rem">{{ $resource->summary }}</p>@endif
             @if($canDownload)
                 @if($resource->media_url)
-                    <p><a class="btn btn-outline" href="{{ $resource->media_url }}" rel="noopener noreferrer" target="_blank">{{ __('View media') }}</a></p>
+                    <p><a class="btn btn-outline" href="{{ protected_media_url('resource', $resource->id, 'media_url', $resource->media_url) }}" rel="noopener noreferrer" target="_blank">{{ __('View media') }}</a></p>
                 @endif
                 @if($resource->body)
                     <div class="prose prose-flow">{!! nl2br(e($resource->body)) !!}</div>

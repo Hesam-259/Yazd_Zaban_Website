@@ -6,9 +6,13 @@ use App\Exceptions\OtpException;
 use App\Models\OtpCode;
 use App\Services\Sms\SmsDriver;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
+use RuntimeException;
+use Throwable;
 
 class OtpService
 {
@@ -52,6 +56,7 @@ class OtpService
         $ipKey = $ip ? 'otp-send-ip:'.$ip : null;
         $perHour = (int) config('yazd.otp.sends_per_hour', 5);
         $perIp = (int) config('yazd.otp.send_ip_per_hour', 20);
+        $lockSeconds = max(45, (int) config('yazd.otp.lock_seconds', 60));
 
         $send = function () use ($phone, $purpose, $ip, $sendKey, $ipKey, $perHour, $perIp) {
             // Recheck limits inside the lock. Concurrent requests cannot all pass the earlier check.
@@ -71,23 +76,26 @@ class OtpService
             $length = (int) config('yazd.otp.length', 6);
             $dev = $this->devModeEnabled();
             $code = $dev ? (string) config('yazd.otp.dev_code') : str_pad((string) random_int(0, 10 ** $length - 1), $length, '0', STR_PAD_LEFT);
+            $message = __('auth.otp_sms', ['code' => $code, 'minutes' => (int) ceil(config('yazd.otp.ttl_seconds') / 60)]);
 
-            if (! $dev) {
-                // Send first so a provider failure does not create a usable code or consume quota.
-                $this->sms->send($phone, __('auth.otp_sms', ['code' => $code, 'minutes' => (int) ceil(config('yazd.otp.ttl_seconds') / 60)]));
-            }
-
-            DB::transaction(function () use ($phone, $purpose, $code, $ip) {
-                // Lock the phone row range so two purposes cannot race into two active codes.
+            // Persist the verifiable OTP and its encrypted delivery payload BEFORE sending the SMS.
+            // If the database write fails, the user never receives a code that cannot be verified.
+            $otp = DB::transaction(function () use ($phone, $purpose, $code, $ip, $message) {
                 OtpCode::query()->where('phone', $phone)->whereNull('consumed_at')->lockForUpdate()->get();
                 OtpCode::query()->where('phone', $phone)->whereNull('consumed_at')->update(['consumed_at' => now()]);
-                OtpCode::create([
+                $payload = Crypt::encryptString(json_encode(['code' => $code, 'message' => $message]));
+
+                return OtpCode::create([
                     'phone' => $phone,
                     'purpose' => $purpose,
                     'code_hash' => Hash::make($code),
                     'expires_at' => now()->addSeconds((int) config('yazd.otp.ttl_seconds', 120)),
                     'max_attempts' => (int) config('yazd.otp.max_attempts', 5),
                     'ip_address' => $ip,
+                    'delivery_status' => 'pending',
+                    'delivery_payload' => $payload,
+                    'delivery_attempts' => 0,
+                    'next_delivery_at' => now(),
                 ]);
             });
 
@@ -95,16 +103,88 @@ class OtpService
             if ($ipKey) {
                 RateLimiter::hit($ipKey, 3600);
             }
+
+            $this->deliver($otp);
         };
 
-        // Fixed lock order: shared IP lock first, then the phone lock.
+        // Fixed lock order: shared IP lock first, then the phone lock. TTL exceeds SMS timeout.
         if ($ipKey) {
-            Cache::lock('otp-send-lock-ip:'.$ip, 15)->block(5, function () use ($phone, $send) {
-                Cache::lock('otp-send-lock:'.$phone, 15)->block(5, $send);
+            Cache::lock('otp-send-lock-ip:'.$ip, $lockSeconds)->block(5, function () use ($phone, $send, $lockSeconds) {
+                Cache::lock('otp-send-lock:'.$phone, $lockSeconds)->block(5, $send);
             });
         } else {
-            Cache::lock('otp-send-lock:'.$phone, 15)->block(5, $send);
+            Cache::lock('otp-send-lock:'.$phone, $lockSeconds)->block(5, $send);
         }
+    }
+
+    /** Send one persisted OTP. Success/failure is stored without ever logging the code. */
+    public function deliver(OtpCode $otp): void
+    {
+        $attempts = (int) $otp->delivery_attempts + 1;
+        if ($this->devModeEnabled()) {
+            $otp->update([
+                'delivery_status' => 'sent', 'delivered_at' => now(), 'delivery_attempts' => $attempts,
+                'next_delivery_at' => null, 'last_delivery_error' => null,
+            ]);
+
+            return;
+        }
+
+        try {
+            if (! $otp->delivery_payload) {
+                throw new RuntimeException('OTP delivery payload is missing.');
+            }
+            $payload = json_decode(Crypt::decryptString($otp->delivery_payload), true);
+            $code = (string) ($payload['code'] ?? '');
+            $message = (string) ($payload['message'] ?? '');
+            if ($code === '' || $message === '') {
+                throw new RuntimeException('OTP delivery payload is invalid.');
+            }
+            $this->sms->send($otp->phone, $message);
+            $otp->update([
+                'delivery_status' => 'sent', 'delivered_at' => now(), 'delivery_attempts' => $attempts,
+                'next_delivery_at' => null, 'last_delivery_error' => null,
+            ]);
+        } catch (Throwable $e) {
+            $delay = max(5, (int) config('yazd.otp.delivery_retry_delay_seconds', 30));
+            $otp->update([
+                'delivery_status' => 'failed',
+                'delivery_attempts' => $attempts,
+                'next_delivery_at' => now()->addSeconds($delay),
+                'last_delivery_error' => mb_substr($e->getMessage(), 0, 500),
+            ]);
+            Log::warning('otp.delivery_failed', ['otp_id' => $otp->id, 'attempts' => $attempts]);
+            throw new RuntimeException('SMS delivery failed.', 0, $e);
+        }
+    }
+
+    /** Retry pending/failed deliveries until expiry and maximum attempts. Returns processed count. */
+    public function retryDeliveries(int $limit = 50): int
+    {
+        $max = max(1, (int) config('yazd.otp.delivery_max_attempts', 3));
+        $rows = OtpCode::query()
+            ->whereIn('delivery_status', ['pending', 'failed'])
+            ->whereNull('consumed_at')
+            ->where('expires_at', '>', now())
+            ->where('delivery_attempts', '<', $max)
+            ->where(function ($q) {
+                $q->whereNull('next_delivery_at')->orWhere('next_delivery_at', '<=', now());
+            })
+            ->orderBy('id')
+            ->limit($limit)
+            ->get();
+
+        $processed = 0;
+        foreach ($rows as $otp) {
+            try {
+                $this->deliver($otp->fresh());
+            } catch (Throwable) {
+                // Failure is recorded on the row; the next run uses bounded backoff.
+            }
+            $processed++;
+        }
+
+        return $processed;
     }
 
     /** Verify and consume an OTP atomically. Verification limits are never cleared on success. */

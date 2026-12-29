@@ -75,6 +75,8 @@ class BookingService
     public function cancelDiscussion(DiscussionRegistration $registration): DiscussionRegistration
     {
         $result = DB::transaction(function () use ($registration) {
+            // Global lock order: user -> session -> registration.
+            User::query()->whereKey($registration->user_id)->lockForUpdate()->first();
             $session = DiscussionSession::query()->lockForUpdate()->findOrFail($registration->discussion_session_id);
             $registration = DiscussionRegistration::query()->lockForUpdate()->findOrFail($registration->id);
             $hours = (int) (site_setting('booking_cancellation_hours', $session->cancellation_hours) ?: $session->cancellation_hours);
@@ -115,7 +117,9 @@ class BookingService
             app(NotificationService::class)->send(
                 $registration->user,
                 __('Booking cancelled'),
-                __('Your free discussion booking was cancelled.'),
+                $registration->payment_status === 'paid'
+                    ? __('Your discussion booking was cancelled. A refund request was created for administrator review.')
+                    : __('Your free discussion booking was cancelled.'),
                 route('bookings.index'),
             );
         }
@@ -292,6 +296,8 @@ class BookingService
     public function cancelClass(ClassBooking $booking): ClassBooking
     {
         $result = DB::transaction(function () use ($booking) {
+            // Global lock order: user -> class slot -> booking.
+            User::query()->whereKey($booking->user_id)->lockForUpdate()->first();
             $slot = ClassSlot::query()->lockForUpdate()->findOrFail($booking->class_slot_id);
             $booking = ClassBooking::query()->lockForUpdate()->findOrFail($booking->id);
             $hours = (int) site_setting('booking_cancellation_hours', '24');
@@ -343,13 +349,16 @@ class BookingService
     public function confirmAfterPayment(DiscussionRegistration|ClassBooking $booking): void
     {
         DB::transaction(function () use ($booking) {
+            // Lock order: user -> item -> booking.
+            $snapshot = $booking->newQuery()->findOrFail($booking->id);
+            User::query()->whereKey($snapshot->user_id)->lockForUpdate()->first();
+            $item = $snapshot instanceof ClassBooking
+                ? ClassSlot::query()->lockForUpdate()->findOrFail($snapshot->class_slot_id)
+                : DiscussionSession::query()->lockForUpdate()->findOrFail($snapshot->discussion_session_id);
             $locked = $booking->newQuery()->lockForUpdate()->findOrFail($booking->id);
             if ($locked->status !== 'pending_payment') {
                 throw new BookingException(__('The booking is not eligible for confirmation.'));
             }
-            $item = $locked instanceof ClassBooking
-                ? ClassSlot::query()->lockForUpdate()->findOrFail($locked->class_slot_id)
-                : DiscussionSession::query()->lockForUpdate()->findOrFail($locked->discussion_session_id);
             $available = $locked instanceof ClassBooking
                 ? ($item->is_published && ! $item->starts_at->isPast())
                 : $item->isOpenForRegistration();

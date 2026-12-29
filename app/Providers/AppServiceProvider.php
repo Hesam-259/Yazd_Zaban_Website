@@ -7,7 +7,10 @@ use App\Services\Sms\ArraySmsDriver;
 use App\Services\Sms\KavenegarSmsDriver;
 use App\Services\Sms\NullSmsDriver;
 use App\Services\Sms\SmsDriver;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
 use Illuminate\Pagination\Paginator;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\ServiceProvider;
 
@@ -34,6 +37,12 @@ class AppServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        RateLimiter::for('lesson-progress', function (Request $request) {
+            return Limit::perMinute(30)->by(($request->user()?->id ?: 'guest').'|'.$request->ip());
+        });
+        RateLimiter::for('exercise-submit', function (Request $request) {
+            return Limit::perMinute(20)->by(($request->user()?->id ?: 'guest').'|'.$request->ip());
+        });
         Paginator::defaultView('pagination.default');
         Paginator::defaultSimpleView('pagination.default');
 

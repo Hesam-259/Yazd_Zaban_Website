@@ -73,14 +73,12 @@ class ExerciseController extends Controller
                 $attempt = $inProgress;
             }
         }
-        // GET never creates an attempt. Starting a new attempt requires an explicit POST.
-        $needsStart = ! $attempt && ! $expired && ((int) $exercise->time_limit_minutes > 0 || $exercise->randomized);
+        // GET never creates an attempt. Every exercise requires an explicit start POST.
+        $needsStart = ! $attempt && ! $expired;
 
-        $questions = $exercise->questions()->get();
-        $order = $attempt?->question_order;
-        if (is_array($order) && $order) {
-            $questions = $questions->sortBy(fn ($q) => array_search((int) $q->id, $order, true) === false ? PHP_INT_MAX : array_search((int) $q->id, $order, true))->values();
-        }
+        $questions = $attempt
+            ? $this->exercises->questionsForAttempt($attempt)
+            : $exercise->questions()->get();
 
         $attempts = ExerciseAttempt::query()->where('exercise_id', $exercise->id)->where('user_id', $user->id)
             ->whereNotIn('status', ['in_progress'])->latest()->limit(10)->get();
@@ -116,11 +114,12 @@ class ExerciseController extends Controller
         $data = $request->validate([
             'answers' => ['nullable', 'array'],
             'answers.*' => ['nullable', 'string', 'max:5000'],
-            'attempt_id' => ['nullable', 'integer'],
+            'attempt_id' => ['required', 'integer'],
         ]);
-        $attempt = $this->exercises->submit($request->user(), $exercise, $data['answers'] ?? [], isset($data['attempt_id']) ? (int) $data['attempt_id'] : null);
+        $outcome = $this->exercises->submit($request->user(), $exercise, $data['answers'] ?? [], (int) $data['attempt_id']);
+        $attempt = $outcome['attempt'];
 
-        return redirect()->route('exercises.result', $attempt)->with('status', __('Saved.'));
+        return redirect()->route('exercises.result', $attempt)->with('status', ! empty($outcome['already']) ? __('This attempt was already submitted.') : __('Saved.'));
     }
 
     public function result(Request $request, ExerciseAttempt $attempt)
@@ -136,9 +135,11 @@ class ExerciseController extends Controller
 
         $revealAnswers = $isGrader || ($attempt->status === 'graded' && ! $attempt->needs_manual_grading);
 
+        $attempt->load('exercise');
+
         return view('student.exercises.result', [
-            'attempt' => $attempt->load('exercise'),
-            'questions' => $attempt->exercise->questions()->get(),
+            'attempt' => $attempt,
+            'questions' => $this->exercises->questionsForAttempt($attempt),
             'revealAnswers' => $revealAnswers,
         ]);
     }
