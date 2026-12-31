@@ -58,7 +58,11 @@ abstract class CrudController extends Controller
     protected function beforeDelete(Model $record): void {}
 
     /** Hook to validate or guard an update before it is written. Throw RuntimeException to reject. */
-    protected function beforeUpdate(Model $record, array $data): void {}
+    /** Hook to adjust data or guard an update. Return the data to persist. */
+    protected function beforeUpdate(Model $record, array $data): array
+    {
+        return $data;
+    }
 
     protected function afterSave(Model $record, bool $created): void {}
 
@@ -143,7 +147,7 @@ abstract class CrudController extends Controller
         try {
             $record = DB::transaction(function () use ($id, $data) {
                 $record = $this->model()::query()->lockForUpdate()->findOrFail($id);
-                $this->beforeUpdate($record, $data);
+                $data = $this->beforeUpdate($record, $data);
                 $record->update($data);
                 $this->afterSave($record, false);
 

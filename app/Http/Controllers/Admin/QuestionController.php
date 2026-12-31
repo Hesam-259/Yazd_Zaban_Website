@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Models\Exercise;
 use App\Models\Question;
+use App\Services\ProtectedFilePrivatizer;
 use App\Support\QuestionValidator;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
@@ -140,8 +141,13 @@ class QuestionController extends CrudController
         $exercise = Exercise::query()->with('course')->find($data['exercise_id'] ?? null);
         if ($exercise && $exercise->course && (int) $exercise->course->finalPrice() > 0) {
             foreach (['image_path', 'audio_url'] as $field) {
-                if (! empty($data[$field]) && preg_match('#^(https?:)?//#i', trim((string) $data[$field]))) {
-                    throw ValidationException::withMessages([$field => __('External URLs are public and cannot protect paid question media. Upload it to private storage.')]);
+                if (! empty($data[$field])) {
+                    $result = app(ProtectedFilePrivatizer::class)
+                        ->privatizeReference((string) $data[$field], ['table' => 'questions', 'id' => (int) ($record?->id ?? 0)]);
+                    if (! $result['ok']) {
+                        throw ValidationException::withMessages([$field => $result['message']]);
+                    }
+                    $data[$field] = $result['path'];
                 }
             }
         }
@@ -151,7 +157,7 @@ class QuestionController extends CrudController
 
     private ?int $moveSourceExerciseId = null;
 
-    protected function beforeUpdate(Model $record, array $data): void
+    protected function beforeUpdate(Model $record, array $data): array
     {
         $target = (int) ($data['exercise_id'] ?? $record->exercise_id);
         if ($target !== (int) $record->exercise_id) {
@@ -162,6 +168,8 @@ class QuestionController extends CrudController
             }
             $this->moveSourceExerciseId = (int) $record->exercise_id;
         }
+
+        return $data;
     }
 
     protected function afterSave(Model $record, bool $created): void

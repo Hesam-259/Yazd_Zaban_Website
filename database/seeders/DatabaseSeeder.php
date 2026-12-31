@@ -55,7 +55,7 @@ class DatabaseSeeder extends Seeder
     {
         foreach (config('yazd.public_defaults') as $key => $value) {
             $group = str_starts_with($key, 'feature_') || in_array($key, ['registration_open', 'maintenance_mode', 'booking_waitlist_enabled', 'referral_enabled'], true) ? 'feature' : 'general';
-            Setting::put($key, (string) $value, $group);
+            Setting::query()->firstOrCreate(['key' => $key], ['value' => is_bool($value) ? ($value ? '1' : '0') : (string) $value, 'group' => $group]);
         }
     }
 

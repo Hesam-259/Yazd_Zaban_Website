@@ -356,7 +356,9 @@ class SecurityAndFinanceTest extends TestCase
         $total = (int) $order->total_amount;
 
         $partial = $service->requestRefund($order, 5000, 'Partial');
-        $service->updateRefund($partial, 'processed', $this->admin);
+        $service->updateRefund($partial, 'approved', $this->admin);
+        $service->updateRefund($partial->fresh(), 'processing', $this->admin);
+        $service->updateRefund($partial->fresh(), 'processed', $this->admin, 'GW-REF-PARTIAL');
         $this->assertSame('partially_refunded', $order->fresh()->status);
         $this->assertSame('active', Enrollment::where('user_id', $this->student->id)->where('course_id', $course->id)->first()->status);
 
@@ -368,7 +370,9 @@ class SecurityAndFinanceTest extends TestCase
         }
 
         $rest = $service->requestRefund($order->fresh(), $total - 5000, 'Rest');
-        $service->updateRefund($rest, 'processed', $this->admin);
+        $service->updateRefund($rest, 'approved', $this->admin);
+        $service->updateRefund($rest->fresh(), 'processing', $this->admin);
+        $service->updateRefund($rest->fresh(), 'processed', $this->admin, 'GW-REF-REST');
         $this->assertSame('refunded', $order->fresh()->status);
         $this->assertSame('revoked', Enrollment::where('user_id', $this->student->id)->where('course_id', $course->id)->first()->status);
         $this->assertNotNull(Refund::where('order_id', $order->id)->first()->processed_at);
@@ -522,7 +526,7 @@ class SecurityAndFinanceTest extends TestCase
     public function test_service_worker_policy_does_not_cache_private_paths(): void
     {
         $sw = file_get_contents(public_path('sw.js'));
-        $this->assertStringContainsString('yz-shell-v5', $sw);
+        $this->assertStringContainsString('yz-shell-v6', $sw);
         $this->assertStringContainsString('allSettled', $sw);
         $this->assertStringNotContainsString("const SHELL = ['/',", $sw);
         $this->assertStringContainsString('PRIVATE_PREFIXES', $sw);

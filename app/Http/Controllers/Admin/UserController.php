@@ -96,7 +96,7 @@ class UserController extends CrudController
     }
 
     /** Keep at least one active administrator. Runs inside the update transaction with a row lock. */
-    protected function beforeUpdate(Model $record, array $data): void
+    protected function beforeUpdate(Model $record, array $data): array
     {
         $wasActiveAdmin = $record->role === 'admin' && $record->is_active;
         $staysActiveAdmin = ($data['role'] ?? $record->role) === 'admin' && (bool) ($data['is_active'] ?? $record->is_active);
@@ -114,6 +114,8 @@ class UserController extends CrudController
         if (($data['role'] ?? null) !== null && $data['role'] !== $record->role) {
             AuditService::log('admin.user.role.change', $record, ['from' => $record->role, 'to' => $data['role']]);
         }
+
+        return $data;
     }
 
     protected function beforeDelete(Model $record): void

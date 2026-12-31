@@ -81,10 +81,10 @@ class PaymentTest extends TestCase
         $negative = route('payments.callback', ['gateway' => 'test', 'Authority' => $order->authority, 'Status' => 'NOK']);
         $this->actingAs($student)->get($negative)->assertRedirect(route('orders.show', $order));
 
-        // An untrusted non-OK browser status does not fail the order or consume retry budget.
+        // An untrusted non-OK browser status does not fail the order; the actual provider attempt is counted once.
         $this->assertSame('pending', $order->fresh()->status);
         $this->assertSame('initiated', Payment::where('order_id', $order->id)->first()->status);
-        $this->assertDatabaseHas('payments', ['order_id' => $order->id, 'verification_attempts' => 0]);
+        $this->assertDatabaseHas('payments', ['order_id' => $order->id, 'status' => 'initiated', 'verification_attempts' => 1]);
         $this->assertDatabaseMissing('enrollments', ['user_id' => $student->id, 'course_id' => $course->id]);
 
         $valid = route('payments.callback', ['gateway' => 'test', 'Authority' => $order->authority, 'Status' => 'OK']);

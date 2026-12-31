@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Course;
 use App\Models\Lesson;
 use App\Services\AuditService;
+use App\Services\ProtectedFilePrivatizer;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -51,6 +52,16 @@ class LessonController extends Controller
             throw ValidationException::withMessages([
                 'media_url' => __('External URLs are public and cannot protect paid lesson media. Upload it to private storage.'),
             ]);
+        }
+        if ((int) $course->finalPrice() > 0 && ! $data['is_free_preview']) {
+            $privatizer = app(ProtectedFilePrivatizer::class);
+            if (! empty($data['media_url'])) {
+                $result = $privatizer->privatizeReference((string) $data['media_url'], ['table' => 'lessons', 'id' => (int) $lesson->id]);
+                if (! $result['ok']) {
+                    throw ValidationException::withMessages(['media_url' => $result['message']]);
+                }
+                $data['media_url'] = $result['path'];
+            }
         }
         DB::transaction(function () use ($course, $lesson, $data) {
             // Same lock order as progress/attempt creation: course -> lesson.

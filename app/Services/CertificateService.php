@@ -27,7 +27,7 @@ class CertificateService
             // Global lock order: user -> course -> enrollment -> cycle -> certificates.
             $lockedUser = User::query()->whereKey($user->id)->lockForUpdate()->first();
             $lockedCourse = Course::query()->whereKey($course->id)->lockForUpdate()->first();
-            if (! $lockedUser || ! $lockedCourse || ! $lockedUser->is_active || ! $lockedCourse->certificate_enabled) {
+            if (! $lockedUser || ! $lockedCourse || ! $lockedUser->is_active) {
                 return null;
             }
             $enrollment = Enrollment::query()
@@ -43,6 +43,15 @@ class CertificateService
             }
             $cycle = $this->lockedCycle($enrollment);
             if (! $cycle || ! in_array($cycle->status, ['active', 'completed'], true) || ! $cycle->completed_at) {
+                return null;
+            }
+            // The certificate policy is frozen when the cycle starts. A later live course
+            // setting change must not alter an existing cycle.
+            $policy = is_array($cycle->completion_policy) ? $cycle->completion_policy : [];
+            $certificateEnabled = array_key_exists('certificate_enabled', $policy)
+                ? (bool) $policy['certificate_enabled']
+                : (bool) $lockedCourse->certificate_enabled;
+            if (! $certificateEnabled) {
                 return null;
             }
             if (! app(EnrollmentService::class)->meetsCompletionRules($lockedUser, $lockedCourse)) {
@@ -84,6 +93,7 @@ class CertificateService
     private function lockedCycle(Enrollment $enrollment): ?EnrollmentCycle
     {
         if (! $enrollment->current_cycle_id) {
+            $course = Course::query()->find($enrollment->course_id);
             $cycle = EnrollmentCycle::create([
                 'enrollment_id' => $enrollment->id,
                 'user_id' => $enrollment->user_id,
@@ -92,7 +102,7 @@ class CertificateService
                 'status' => 'completed',
                 'started_at' => $enrollment->cycle_started_at ?? $enrollment->enrolled_at ?? now(),
                 'completed_at' => $enrollment->completed_at,
-            ]);
+            ] + ($course ? app(EnrollmentService::class)->snapshotForCourse($course) : []));
             $enrollment->update(['current_cycle_id' => $cycle->id]);
 
             return $cycle;

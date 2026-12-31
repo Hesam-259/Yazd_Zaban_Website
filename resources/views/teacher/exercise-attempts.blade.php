@@ -16,7 +16,11 @@
                         <span class="badge badge-warn">{{ __('Pending review') }} · {{ display_number(rtrim(rtrim(number_format((float) $attempt->max_score, 1), '0'), '.')) }} pt</span>
                     </div>
                     @if($attempt->exercise)
-                        @foreach($attempt->exercise->questions()->get() as $question)
+                        @php($snapshotQuestions = app(\App\Services\ExerciseService::class)->questionsForAttempt($attempt))
+                        @if($snapshotQuestions->first()?->legacy_snapshot)
+                            <div class="alert">{{ __('Legacy attempt: it has no saved question snapshot. Current questions are shown.') }}</div>
+                        @endif
+                        @foreach($snapshotQuestions as $question)
                             @php($detail = $attempt->answers[$question->id] ?? [])
                             <div class="small"><strong>{{ $question->question }}</strong><div dir="ltr">{{ $detail['given'] ?? '—' }}</div></div>
                         @endforeach

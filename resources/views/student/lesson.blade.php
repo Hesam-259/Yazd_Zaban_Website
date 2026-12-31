@@ -21,7 +21,7 @@
             @php($lessonMediaExternal = $lesson->media_url && preg_match('#^(https?:)?//#i', trim((string) $lesson->media_url)))
             @php($allowExternalLessonMedia = $lesson->is_free_preview || (int) $course->finalPrice() <= 0)
             @php($lessonMediaUrl = $lessonMediaExternal ? ($allowExternalLessonMedia ? $lesson->media_url : null) : protected_media_url('lesson', $lesson->id, 'media_url', $lesson->media_url))
-            <div data-progress-url="{{ $progressUrl }}" data-lesson-seconds="{{ $durationSeconds }}" data-watched-seconds="{{ (int) ($progress?->watched_seconds ?? 0) }}">
+            <div data-progress-url="{{ $progressUrl }}" data-lesson-seconds="{{ $durationSeconds }}" data-watched-seconds="{{ (int) ($progress?->watched_seconds ?? 0) }}" data-last-position="{{ (int) ($progress?->last_position_seconds ?? 0) }}">
                 @if($lesson->type === 'video')
                     @if($lessonMediaUrl)
                         <video class="media-frame" controls preload="metadata" playsinline data-start-position="{{ $progress?->last_position_seconds ?? 0 }}" src="{{ $lessonMediaUrl }}">

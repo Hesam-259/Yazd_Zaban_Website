@@ -34,7 +34,19 @@ class SubmissionController extends Controller
             abort_unless($expected && $expected === $type, 404);
         }
 
-        return view('student.submissions.create', ['exercise' => $exercise, 'type' => $type]);
+        $prompt = $exercise ? $this->promptFor($exercise) : null;
+        $exerciseExternal = $exercise?->media_url && preg_match('#^(https?:)?//#i', trim((string) $exercise->media_url));
+        $exercisePaid = $exercise?->course && (int) $exercise->course->finalPrice() > 0;
+        $promptMedia = $exercise && $exercise->media_url && (! $exerciseExternal || ! $exercisePaid)
+            ? protected_media_url('exercise', $exercise->id, 'media_url', $exercise->media_url)
+            : null;
+
+        return view('student.submissions.create', [
+            'exercise' => $exercise,
+            'type' => $type,
+            'prompt' => $prompt,
+            'promptMedia' => $promptMedia,
+        ]);
     }
 
     public function store(Request $request, EnrollmentService $enrollments)
@@ -71,12 +83,23 @@ class SubmissionController extends Controller
         }
         $submission = null;
         try {
+            $cycleId = null;
+            if ($exercise && $exercise->course_id) {
+                $enrollment = $enrollments->activeEnrollment($request->user(), $exercise->course);
+                if ($enrollment) {
+                    $cycleId = $enrollments->activeCycle($request->user(), $exercise->course)?->id;
+                }
+            }
+            $prompt = $exercise ? $this->promptFor($exercise) : ($data['prompt'] ?? null);
             $submission = Submission::create([
                 'user_id' => $request->user()->id,
                 'exercise_id' => $exercise?->id,
                 'course_id' => $exercise?->course_id,
+                'cycle_id' => $cycleId,
                 'type' => $data['type'],
-                'prompt' => $data['prompt'] ?? $exercise?->instructions,
+                'prompt' => $prompt,
+                'prompt_media_url' => $exercise?->media_url,
+                'exercise_version' => $exercise ? (int) ($exercise->content_version ?: 1) : null,
                 'audio_path' => $audioPath,
                 'text_content' => $data['text_content'] ?? null,
                 'status' => 'pending',
@@ -90,6 +113,23 @@ class SubmissionController extends Controller
         }
 
         return redirect()->route('submissions.show', $submission)->with('status', __('Saved.'));
+    }
+
+    private function promptFor(Exercise $exercise): string
+    {
+        $passage = trim((string) ($exercise->passage ?? ''));
+        if ($passage !== '') {
+            return $passage;
+        }
+        $question = $exercise->questions()
+            ->whereIn('type', ['essay', 'audio'])
+            ->orderBy('position')->orderBy('id')->value('question');
+        if ($question) {
+            return (string) $question;
+        }
+        $first = $exercise->questions()->orderBy('position')->orderBy('id')->value('question');
+
+        return (string) ($first ?: ($exercise->instructions ?? $exercise->title));
     }
 
     private function expectedSubmissionType(Exercise $exercise): ?string

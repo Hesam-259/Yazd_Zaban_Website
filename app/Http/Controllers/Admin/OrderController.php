@@ -60,9 +60,14 @@ class OrderController extends Controller
 
     public function updateRefund(Request $request, Refund $refund)
     {
-        $data = $request->validate(['status' => ['required', 'in:'.implode(',', Refund::STATUSES)]]);
+        $data = $request->validate([
+            'status' => ['required', 'in:'.implode(',', Refund::STATUSES)],
+            'reference' => ['nullable', 'string', 'max:191', 'required_if:status,processed'],
+        ], [
+            'reference.required_if' => __('A payment gateway refund reference is required before marking a refund as processed.'),
+        ]);
         try {
-            $updated = $this->payments->updateRefund($refund, $data['status'], $request->user());
+            $updated = $this->payments->updateRefund($refund, $data['status'], $request->user(), $data['reference'] ?? null);
         } catch (PaymentException $e) {
             return back()->withErrors(['refund' => $e->getMessage()]);
         }

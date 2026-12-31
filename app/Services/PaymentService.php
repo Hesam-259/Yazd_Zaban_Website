@@ -460,8 +460,20 @@ class PaymentService
             $token = (int) $locked->verification_lease_token + 1;
 
             if ($negativeCallback) {
-                // An untrusted non-OK browser status must never poison a paid attempt or consume
-                // retry budget. Claim briefly, verify with the provider, and revert on failure.
+                // A negative browser status is untrusted, but every real provider verification
+                // attempt consumes the bounded budget. Exhaustion goes to reconciliation.
+                if ((int) $locked->verification_attempts >= $maxAttempts
+                    && ($locked->status === 'verifying' || in_array($locked->status, ['initiating', 'initializing', 'initiated', 'failed', 'cancelled', 'expired'], true))) {
+                    $payload = ($locked->payload ?? []) + ['reason' => 'verification_retries_exhausted'];
+                    $locked->update([
+                        'status' => 'reconciliation_required',
+                        'payload' => $payload,
+                        'verification_lease_expires_at' => null,
+                        'verification_next_attempt_at' => null,
+                    ]);
+
+                    return ['exhausted' => true, 'order' => $order->refresh(), 'payment' => $locked->refresh()];
+                }
                 if ($locked->status === 'verifying') {
                     if (($locked->verification_lease_expires_at && $locked->verification_lease_expires_at->isFuture())
                         || ($locked->verification_next_attempt_at && $locked->verification_next_attempt_at->isFuture())) {
@@ -483,6 +495,7 @@ class PaymentService
                     'verification_started_at' => $now,
                     'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
                     'verification_next_attempt_at' => null,
+                    'verification_attempts' => (int) $locked->verification_attempts + 1,
                     'verification_lease_token' => $token,
                 ]);
 
@@ -629,7 +642,7 @@ class PaymentService
                 $negative = (bool) ($locked->payload['negative_callback'] ?? false);
                 $token = (int) $locked->verification_lease_token + 1;
                 $locked->update([
-                    'verification_attempts' => $negative ? (int) $locked->verification_attempts : (int) $locked->verification_attempts + 1,
+                    'verification_attempts' => (int) $locked->verification_attempts + 1,
                     'verification_started_at' => $now,
                     'verification_lease_expires_at' => $now->copy()->addSeconds($lease),
                     'verification_next_attempt_at' => null,
@@ -746,14 +759,27 @@ class PaymentService
                     return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => false, 'notify_admin' => false, 'state' => 'noop'];
                 }
                 if ($negativeCallback) {
-                    $previous = (string) ($payment->payload['previous_status'] ?? 'initiated');
-                    if (! in_array($previous, ['initializing', 'initiated', 'failed', 'cancelled', 'expired', 'reconciliation_required'], true)) {
-                        $previous = 'initiated';
-                    }
+                    $maxAttempts = max(1, (int) config('yazd.payment.verification_max_attempts', 5));
                     $payload = array_merge($payment->payload ?? [], [
                         'negative_check_result' => 'not_verified',
                         'negative_checked_at' => now()->toIso8601String(),
                     ] + $audit);
+                    if ((int) $payment->verification_attempts >= $maxAttempts) {
+                        $payload['reason'] = 'verification_retries_exhausted';
+                        $payment->update([
+                            'status' => 'reconciliation_required',
+                            'payload' => $payload,
+                            'verification_lease_expires_at' => null,
+                            'verification_next_attempt_at' => null,
+                        ]);
+                        Log::warning('payment.reconciliation_required', ['order_id' => $order->id, 'payment_id' => $payment->id, 'reason' => 'verification_retries_exhausted']);
+
+                        return ['order' => $order->refresh(), 'payment' => $payment->refresh(), 'notify_user' => false, 'promote' => false, 'notify_admin' => true, 'reason' => 'verification_retries_exhausted', 'state' => 'reconciliation'];
+                    }
+                    $previous = (string) ($payment->payload['previous_status'] ?? 'initiated');
+                    if (! in_array($previous, ['initializing', 'initiated', 'failed', 'cancelled', 'expired', 'reconciliation_required'], true)) {
+                        $previous = 'initiated';
+                    }
                     $payment->update([
                         'status' => $previous,
                         'payload' => $payload,
@@ -922,6 +948,9 @@ class PaymentService
             $callback = ['Authority' => (string) $snapshot->authority, 'Status' => 'OK'];
         }
         $callback['Authority'] = (string) $snapshot->authority;
+        // Administrator verification is an explicit provider API check; never let a stored
+        // browser Status field decide the outcome.
+        $callback['Status'] = 'OK';
         try {
             $result = $gateway->verify($order, $callback, (string) $snapshot->authority);
         } catch (Throwable $e) {
@@ -1225,13 +1254,13 @@ class PaymentService
         });
     }
 
-    public function updateRefund(Refund $refund, string $status, ?User $processor = null): Refund
+    public function updateRefund(Refund $refund, string $status, ?User $processor = null, ?string $reference = null): Refund
     {
         if (! in_array($status, Refund::STATUSES, true)) {
             throw new PaymentException(__('Invalid refund status.'));
         }
 
-        $result = DB::transaction(function () use ($refund, $status, $processor) {
+        $result = DB::transaction(function () use ($refund, $status, $processor, $reference) {
             $snapshot = Refund::query()->findOrFail($refund->id);
             [$order] = $this->lockOrderContext($snapshot->order_id);
             $refund = Refund::query()->lockForUpdate()->findOrFail($snapshot->id);
@@ -1240,8 +1269,8 @@ class PaymentService
                 return ['refund' => $refund, 'order' => $order, 'notify' => false, 'changed' => false];
             }
             $allowed = [
-                'requested' => ['approved', 'rejected', 'processing', 'processed'],
-                'approved' => ['processing', 'rejected', 'processed'],
+                'requested' => ['approved', 'rejected'],
+                'approved' => ['processing', 'rejected'],
                 'processing' => ['processed', 'failed'],
                 'failed' => ['processing', 'rejected'],
                 'processed' => [],
@@ -1252,6 +1281,9 @@ class PaymentService
             }
 
             if ($status === 'processed') {
+                if (trim((string) $reference) === '') {
+                    throw new PaymentException(__('A payment gateway refund reference is required before marking a refund as processed.'));
+                }
                 $otherProcessed = (int) Refund::query()->where('order_id', $order->id)->where('status', 'processed')->where('id', '!=', $refund->id)->sum('amount');
                 if ($otherProcessed + (int) $refund->amount > (int) $order->total_amount) {
                     throw new PaymentException(__('Refund total exceeds the paid amount.'));
@@ -1262,6 +1294,7 @@ class PaymentService
             $data = ['status' => $status, 'processed_by' => $processor?->id ?? $refund->processed_by];
             if ($status === 'processed') {
                 $data['processed_at'] = $refund->processed_at ?? now();
+                $data['reference'] = mb_substr(trim((string) $reference), 0, 191);
             }
             $refund->update($data);
             AuditService::log('refund.status', $refund, ['order_id' => $order->id, 'from' => $fromStatus, 'to' => $status]);
