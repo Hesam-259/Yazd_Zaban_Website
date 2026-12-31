@@ -9,6 +9,7 @@ use App\Services\EnrollmentService;
 use App\Services\ProtectedMediaService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Throwable;
 
 class SubmissionController extends Controller
@@ -71,13 +72,25 @@ class SubmissionController extends Controller
         $audioPath = null;
         if ($request->hasFile('audio')) {
             $file = $request->file('audio');
-            // Validate detected MIME type, not only the extension.
-            $allowed = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/mp4', 'audio/webm', 'audio/x-m4a'];
-            if (! in_array($file->getMimeType(), $allowed, true)) {
+            // Validate detected MIME type and store with the canonical extension so the
+            // filename, MIME type, response header and file bytes stay consistent.
+            $allowed = [
+                'audio/mpeg' => 'mp3', 'audio/mp3' => 'mp3',
+                'audio/wav' => 'wav', 'audio/x-wav' => 'wav',
+                'audio/ogg' => 'ogg', 'audio/mp4' => 'm4a', 'audio/x-m4a' => 'm4a',
+                'audio/webm' => 'webm',
+            ];
+            $mime = strtolower((string) $file->getMimeType());
+            if (! isset($allowed[$mime]) || ! $file->isValid() || (int) $file->getSize() <= 0) {
                 return back()->withInput()->withErrors(['audio' => __('media.invalid_type')]);
             }
-            $audioPath = $file->store('submissions/audio', 'local');
-            if (! $audioPath || ! Storage::disk('local')->exists($audioPath)) {
+            $name = Str::uuid()->toString().'.'.$allowed[$mime];
+            $audioPath = $file->storeAs('submissions/audio', $name, 'local');
+            if (! $audioPath || ! Storage::disk('local')->exists($audioPath) || (int) Storage::disk('local')->size($audioPath) <= 0) {
+                if ($audioPath) {
+                    Storage::disk('local')->delete($audioPath);
+                }
+
                 return back()->withInput()->withErrors(['audio' => __('media.upload_failed')]);
             }
         }

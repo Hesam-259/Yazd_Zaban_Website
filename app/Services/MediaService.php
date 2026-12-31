@@ -57,15 +57,28 @@ class MediaService
         ]);
     }
 
-    /** A file that is still referenced by content cannot be deleted. */
-    public function isInUse(MediaAsset $asset): bool
+    /** Normalize a stored local media reference for exact comparison. */
+    public function normalizeReference(?string $value): ?string
     {
-        // Another media record can point to the same physical file.
-        if (MediaAsset::query()->where('id', '!=', $asset->id)->where('disk', $asset->disk)->where('path', $asset->path)->exists()) {
-            return true;
+        $value = trim((string) $value);
+        if ($value === '') {
+            return null;
         }
-        $needles = ['%'.$asset->path.'%', '%'.basename($asset->path).'%'];
+        $path = ltrim($value, '/');
+        if (str_starts_with($path, 'storage/')) {
+            $path = substr($path, 8);
+        }
 
+        return $path === '' ? null : $path;
+    }
+
+    /** True when any content record or immutable attempt snapshot references this exact path. */
+    public function isPathInUse(string $path): bool
+    {
+        $target = $this->normalizeReference($path);
+        if ($target === null) {
+            return false;
+        }
         $checks = [
             ['users', 'avatar_path'], ['courses', 'thumbnail'], ['lessons', 'media_url'], ['lessons', 'attachment_path'],
             ['resources', 'file_path'], ['resources', 'media_url'], ['articles', 'cover_image'],
@@ -73,22 +86,76 @@ class MediaService
             ['submissions', 'audio_path'], ['homepage_sections', 'image'], ['vocabulary_words', 'audio_url'],
         ];
         foreach ($checks as [$table, $column]) {
-            foreach ($needles as $needle) {
-                if (DB::table($table)->where($column, 'like', $needle)->exists()) {
+            $found = false;
+            DB::table($table)->select(['id', $column])->orderBy('id')
+                ->chunkById(500, function ($rows) use ($column, $target, &$found) {
+                    foreach ($rows as $row) {
+                        $value = $row->{$column} ?? null;
+                        if ($value !== null && $this->normalizeReference((string) $value) === $target) {
+                            $found = true;
+
+                            return false;
+                        }
+                    }
+
+                    return true;
+                });
+            if ($found) {
+                return true;
+            }
+        }
+
+        // Attempt snapshots are JSON. Decode and compare exact stored paths, never LIKE.
+        $snapshotFound = false;
+        DB::table('exercise_attempts')->select(['id', 'question_snapshot', 'exercise_snapshot'])->orderBy('id')
+            ->chunkById(200, function ($rows) use ($target, &$snapshotFound) {
+                foreach ($rows as $row) {
+                    foreach (['question_snapshot', 'exercise_snapshot'] as $column) {
+                        $data = is_string($row->{$column}) ? json_decode($row->{$column}, true) : $row->{$column};
+                        if ($this->jsonReferencesPath($data, $target)) {
+                            $snapshotFound = true;
+
+                            return false;
+                        }
+                    }
+                }
+
+                return true;
+            });
+
+        return $snapshotFound;
+    }
+
+    private function jsonReferencesPath(mixed $data, string $target): bool
+    {
+        if (is_array($data)) {
+            foreach ($data as $key => $value) {
+                if (is_string($key) && in_array($key, ['path', 'original', 'media_url', 'image_path', 'audio_url'], true) && is_string($value)) {
+                    if ($this->normalizeReference($value) === $target) {
+                        return true;
+                    }
+                    if (str_starts_with($value, 'attempt-media/') && $value === $target) {
+                        return true;
+                    }
+                }
+                if (is_array($value) && $this->jsonReferencesPath($value, $target)) {
                     return true;
                 }
             }
         }
 
-        // Immutable exercise attempt snapshots can still reference a file after the live question changes.
-        foreach ($needles as $needle) {
-            if (DB::table('exercise_attempts')->where('question_snapshot', 'like', $needle)->exists()
-                || DB::table('exercise_attempts')->where('exercise_snapshot', 'like', $needle)->exists()) {
-                return true;
-            }
+        return false;
+    }
+
+    /** A file that is still referenced by content cannot be deleted. */
+    public function isInUse(MediaAsset $asset): bool
+    {
+        // Another media record can point to the same physical file.
+        if (MediaAsset::query()->where('id', '!=', $asset->id)->where('disk', $asset->disk)->where('path', $asset->path)->exists()) {
+            return true;
         }
 
-        return false;
+        return $this->isPathInUse($asset->path);
     }
 
     public function delete(MediaAsset $asset): void

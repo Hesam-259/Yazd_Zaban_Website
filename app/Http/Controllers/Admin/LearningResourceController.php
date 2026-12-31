@@ -92,6 +92,21 @@ class LearningResourceController extends CrudController
         ];
     }
 
+    protected function lockForWrite(array $data, ?Model $record): void
+    {
+        $ids = [];
+        foreach ([$record?->course_id, $data['course_id'] ?? null] as $id) {
+            if ($id) {
+                $ids[] = (int) $id;
+            }
+        }
+        $ids = array_values(array_unique(array_filter($ids)));
+        sort($ids);
+        if ($ids) {
+            Course::query()->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
+        }
+    }
+
     protected function prepareData(array $data, ?Model $record, Request $request): array
     {
         if (empty($data['slug'])) {

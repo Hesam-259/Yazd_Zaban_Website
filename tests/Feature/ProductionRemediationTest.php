@@ -67,7 +67,8 @@ class ProductionRemediationTest extends TestCase
         $audio = $course->lessons()->where('type', 'audio')->firstOrFail();
         app(EnrollmentService::class)->enroll($student, $course);
 
-        $start = now();
+        // Start exactly on a whole second: database timestamp columns store second precision.
+        $start = now()->startOfSecond();
         Carbon::setTestNow($start);
         $service = app(EnrollmentService::class);
 

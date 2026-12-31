@@ -9,6 +9,7 @@ use App\Models\Question;
 use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 
@@ -98,7 +99,11 @@ class ExerciseService
         ])->values()->all();
     }
 
-    /** Copy local question media to an immutable private path so later edits do not alter an attempt. */
+    /**
+     * Copy local question media to an immutable private path so later edits do not alter
+     * an attempt. A required local snapshot that cannot be verified aborts attempt creation
+     * instead of silently creating an attempt with missing media.
+     */
     private function snapshotMedia(?string $value): ?array
     {
         if (! $value) {
@@ -113,7 +118,7 @@ class ExerciseService
             $path = substr($path, 8);
         }
         if ($path === '' || str_contains($path, '..') || str_contains($path, "\0") || ! preg_match('#^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$#', $path)) {
-            return ['external' => null, 'path' => null, 'original' => $raw];
+            throw ValidationException::withMessages(['media' => __('Exercise media has an invalid path. Ask an administrator to fix it before starting.')]);
         }
         $disk = null;
         foreach (['local', 'public'] as $candidate) {
@@ -123,12 +128,13 @@ class ExerciseService
             }
         }
         if (! $disk) {
-            return ['external' => null, 'path' => null, 'original' => $raw];
+            throw ValidationException::withMessages(['media' => __('Exercise media is missing. Ask an administrator to upload it again before starting.')]);
         }
+        $temp = null;
         try {
             $sourceHash = hash_file('sha256', Storage::disk($disk)->path($path));
             if ($sourceHash === false) {
-                return ['external' => null, 'path' => null, 'original' => $raw];
+                throw new \RuntimeException('Cannot hash source media.');
             }
             $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
             $snapshotPath = 'attempt-media/'.$sourceHash.($extension ? '.'.$extension : '');
@@ -136,33 +142,44 @@ class ExerciseService
                 && hash_file('sha256', Storage::disk('local')->path($snapshotPath)) === $sourceHash;
             if (! $validExisting) {
                 // Replace a missing or corrupted snapshot through a verified temporary copy.
-                if (Storage::disk('local')->exists($snapshotPath)) {
-                    Storage::disk('local')->delete($snapshotPath);
-                }
-                $temp = $snapshotPath.'.tmp-'.bin2hex(random_bytes(4));
+                $temp = $snapshotPath.'.tmp-'.bin2hex(random_bytes(6));
                 $stream = Storage::disk($disk)->readStream($path);
-                if (is_resource($stream)) {
-                    Storage::disk('local')->writeStream($temp, $stream);
+                if (! is_resource($stream)) {
+                    throw new \RuntimeException('Cannot read source media.');
+                }
+                try {
+                    $written = Storage::disk('local')->writeStream($temp, $stream);
+                } finally {
                     if (is_resource($stream)) {
                         fclose($stream);
                     }
                 }
-                if (Storage::disk('local')->exists($temp)
-                    && hash_file('sha256', Storage::disk('local')->path($temp)) === $sourceHash) {
-                    Storage::disk('local')->move($temp, $snapshotPath);
-                } elseif (Storage::disk('local')->exists($temp)) {
-                    Storage::disk('local')->delete($temp);
+                if (! $written || ! Storage::disk('local')->exists($temp)
+                    || hash_file('sha256', Storage::disk('local')->path($temp)) !== $sourceHash) {
+                    throw new \RuntimeException('Snapshot verification failed.');
                 }
+                if (Storage::disk('local')->exists($snapshotPath)) {
+                    Storage::disk('local')->delete($snapshotPath);
+                }
+                if (! Storage::disk('local')->move($temp, $snapshotPath)) {
+                    throw new \RuntimeException('Cannot store snapshot.');
+                }
+                $temp = null;
             }
-            if (Storage::disk('local')->exists($snapshotPath)
-                && hash_file('sha256', Storage::disk('local')->path($snapshotPath)) === $sourceHash) {
-                return ['external' => null, 'path' => $snapshotPath, 'original' => $raw];
+            if (! Storage::disk('local')->exists($snapshotPath)
+                || hash_file('sha256', Storage::disk('local')->path($snapshotPath)) !== $sourceHash) {
+                throw new \RuntimeException('Snapshot hash mismatch.');
             }
-        } catch (\Throwable) {
-            // Fall back to the original reference; access is still checked per request.
-        }
 
-        return ['external' => null, 'path' => null, 'original' => $raw];
+            return ['external' => null, 'path' => $snapshotPath, 'original' => $raw];
+        } catch (\Throwable $e) {
+            if ($temp && Storage::disk('local')->exists($temp)) {
+                Storage::disk('local')->delete($temp);
+            }
+            Log::error('exercise.snapshot_failed', ['path' => $path, 'error' => get_class($e)]);
+
+            throw ValidationException::withMessages(['media' => __('Exercise media could not be saved privately. Try again later or ask an administrator to check storage.')]);
+        }
     }
 
     /** @return array<string, mixed> */

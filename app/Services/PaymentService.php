@@ -1284,7 +1284,14 @@ class PaymentService
                 if (trim((string) $reference) === '') {
                     throw new PaymentException(__('A payment gateway refund reference is required before marking a refund as processed.'));
                 }
-                $otherProcessed = (int) Refund::query()->where('order_id', $order->id)->where('status', 'processed')->where('id', '!=', $refund->id)->sum('amount');
+                $otherProcessed = (int) Refund::query()
+                    ->where('order_id', $order->id)
+                    ->where('status', 'processed')
+                    ->where('id', '!=', $refund->id)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->pluck('amount')
+                    ->sum();
                 if ($otherProcessed + (int) $refund->amount > (int) $order->total_amount) {
                     throw new PaymentException(__('Refund total exceeds the paid amount.'));
                 }
@@ -1300,7 +1307,13 @@ class PaymentService
             AuditService::log('refund.status', $refund, ['order_id' => $order->id, 'from' => $fromStatus, 'to' => $status]);
 
             if ($status === 'processed') {
-                $processedTotal = (int) Refund::query()->where('order_id', $order->id)->where('status', 'processed')->sum('amount');
+                $processedTotal = (int) Refund::query()
+                    ->where('order_id', $order->id)
+                    ->where('status', 'processed')
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->pluck('amount')
+                    ->sum();
                 $full = $processedTotal >= (int) $order->total_amount;
                 $order->update(['status' => $full ? 'refunded' : 'partially_refunded']);
 

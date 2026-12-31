@@ -64,6 +64,9 @@ abstract class CrudController extends Controller
         return $data;
     }
 
+    /** Lock any parent content rows before the record row, matching the global lock order. */
+    protected function lockForWrite(array $data, ?Model $record): void {}
+
     protected function afterSave(Model $record, bool $created): void {}
 
     public function index(Request $request)
@@ -113,9 +116,11 @@ abstract class CrudController extends Controller
 
     public function store(Request $request)
     {
-        $data = $this->normalize($request->validate($this->rules(null)), null, $request);
+        $validated = $request->validate($this->rules(null));
         try {
-            $record = DB::transaction(function () use ($data) {
+            $record = DB::transaction(function () use ($validated, $request) {
+                $this->lockForWrite($validated, null);
+                $data = $this->normalize($validated, null, $request);
                 $record = $this->model()::create($data);
                 $this->afterSave($record, true);
 
@@ -143,10 +148,13 @@ abstract class CrudController extends Controller
 
     public function update(Request $request, string $id)
     {
-        $data = $this->normalize($request->validate($this->rules($this->model()::query()->find($id) ?? new ($this->model())())), $this->model()::query()->find($id), $request);
+        $snapshot = $this->model()::query()->findOrFail($id);
+        $validated = $request->validate($this->rules($snapshot));
         try {
-            $record = DB::transaction(function () use ($id, $data) {
+            $record = DB::transaction(function () use ($id, $validated, $request, $snapshot) {
+                $this->lockForWrite($validated, $snapshot);
                 $record = $this->model()::query()->lockForUpdate()->findOrFail($id);
+                $data = $this->normalize($validated, $record, $request);
                 $data = $this->beforeUpdate($record, $data);
                 $record->update($data);
                 $this->afterSave($record, false);

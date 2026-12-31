@@ -255,6 +255,62 @@ test.describe('media progress and PWA isolation', () => {
     await context.close();
   });
 
+
+  test('audio recorder uses the recorded MIME extension, stops tracks, and shows unsupported fallback', async ({ browser }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      window.__trackStopped = false;
+      const track = { kind: 'audio', stop() { window.__trackStopped = true; } };
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia: async () => ({ getTracks: () => [track] }) },
+      });
+      class FakeMediaRecorder {
+        static isTypeSupported(type) { return String(type).startsWith('audio/ogg'); }
+        constructor(stream, options) {
+          this.mimeType = (options && options.mimeType) || 'audio/ogg';
+          this.state = 'inactive';
+        }
+        start() {
+          this.state = 'recording';
+          setTimeout(() => {
+            if (this.ondataavailable) {
+              this.ondataavailable({ data: new Blob([new Uint8Array([79, 103, 103, 83, 1, 2, 3])], { type: 'audio/ogg' }) });
+            }
+          }, 10);
+        }
+        stop() {
+          this.state = 'inactive';
+          if (this.onstop) this.onstop();
+        }
+      }
+      Object.defineProperty(window, 'MediaRecorder', { configurable: true, writable: true, value: FakeMediaRecorder });
+    });
+    await login(page, '09120000002');
+    await page.goto(`${BASE}/submissions/create?type=speaking`);
+    await page.click('[data-recorder-start]');
+    await expect(page.locator('[data-recorder-stop]')).toBeEnabled();
+    await page.click('[data-recorder-stop]');
+    await expect.poll(async () => page.evaluate(() => {
+      const input = document.querySelector('#audio-input');
+      return input && input.files[0] ? input.files[0].name + '|' + input.files[0].type : '';
+    })).toBe('recording.ogg|audio/ogg');
+    expect(await page.evaluate(() => window.__trackStopped)).toBe(true);
+    await context.close();
+
+    const unsupported = await browser.newContext();
+    const weakPage = await unsupported.newPage();
+    await weakPage.addInitScript(() => {
+      Object.defineProperty(window, 'MediaRecorder', { configurable: true, writable: true, value: undefined });
+    });
+    await login(weakPage, '09120000002');
+    await weakPage.goto(`${BASE}/submissions/create?type=speaking`);
+    await expect(weakPage.locator('[data-recorder-start]')).toBeDisabled();
+    await expect(weakPage.locator('[data-recorder-status]')).toContainText('not supported');
+    await unsupported.close();
+  });
+
   test('logout clears account/public page caches but keeps the offline shell, then another account logs in', async ({ browser }) => {
     const context = await browser.newContext();
     const page = await context.newPage();
