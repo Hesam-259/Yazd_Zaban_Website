@@ -47,26 +47,25 @@ class LessonController extends Controller
         ]);
         $data['is_free_preview'] = (bool) ($data['is_free_preview'] ?? false);
         $data['downloadable'] = (bool) ($data['downloadable'] ?? false);
-        if (! empty($data['media_url']) && preg_match('#^(https?:)?//#i', trim((string) $data['media_url']))
-            && ! $data['is_free_preview'] && (int) $course->finalPrice() > 0) {
-            throw ValidationException::withMessages([
-                'media_url' => __('External URLs are public and cannot protect paid lesson media. Upload it to private storage.'),
-            ]);
-        }
-        if ((int) $course->finalPrice() > 0 && ! $data['is_free_preview']) {
-            $privatizer = app(ProtectedFilePrivatizer::class);
-            if (! empty($data['media_url'])) {
-                $result = $privatizer->privatizeReference((string) $data['media_url'], ['table' => 'lessons', 'id' => (int) $lesson->id]);
-                if (! $result['ok']) {
-                    throw ValidationException::withMessages(['media_url' => $result['message']]);
-                }
-                $data['media_url'] = $result['path'];
-            }
-        }
         DB::transaction(function () use ($course, $lesson, $data) {
             // Same lock order as progress/attempt creation: course -> lesson.
             $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
             $lockedLesson = Lesson::query()->where('course_id', $lockedCourse->id)->lockForUpdate()->findOrFail($lesson->id);
+            if ((int) $lockedCourse->finalPrice() > 0 && ! $data['is_free_preview']) {
+                if (! empty($data['media_url']) && preg_match('#^(https?:)?//#i', trim((string) $data['media_url']))) {
+                    throw ValidationException::withMessages([
+                        'media_url' => __('External URLs are public and cannot protect paid lesson media. Upload it to private storage.'),
+                    ]);
+                }
+                if (! empty($data['media_url'])) {
+                    $result = app(ProtectedFilePrivatizer::class)
+                        ->privatizeReference((string) $data['media_url'], ['table' => 'lessons', 'id' => (int) $lockedLesson->id]);
+                    if (! $result['ok']) {
+                        throw ValidationException::withMessages(['media_url' => $result['message']]);
+                    }
+                    $data['media_url'] = $result['path'];
+                }
+            }
             $lockedLesson->update($data);
             $lockedCourse->update(['duration_minutes' => (int) $lockedCourse->lessons()->sum('duration_minutes')]);
             AuditService::log('teacher.lesson.update', $lockedLesson, ['course_id' => $lockedCourse->id]);

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Admin;
 
+use App\Models\Course;
 use App\Models\Exercise;
 use App\Models\Question;
 use App\Services\ProtectedFilePrivatizer;
@@ -106,6 +107,21 @@ class QuestionController extends CrudController
             'points' => ['nullable', 'integer', 'min:1', 'max:100'],
             'position' => ['nullable', 'integer', 'min:0'],
         ];
+    }
+
+    protected function lockForWrite(array $data, ?Model $record): void
+    {
+        $exerciseIds = array_values(array_unique(array_filter([
+            (int) ($record?->exercise_id ?? 0),
+            (int) ($data['exercise_id'] ?? 0),
+        ])));
+        if (! $exerciseIds) {
+            return;
+        }
+        $courseIds = Exercise::query()->whereIn('id', $exerciseIds)->whereNotNull('course_id')->pluck('course_id')->map(fn ($v) => (int) $v)->unique()->sort()->values();
+        if ($courseIds->isNotEmpty()) {
+            Course::query()->whereIn('id', $courseIds)->orderBy('id')->lockForUpdate()->get();
+        }
     }
 
     protected function prepareData(array $data, ?Model $record, Request $request): array

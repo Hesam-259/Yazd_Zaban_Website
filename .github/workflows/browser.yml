@@ -61,3 +61,63 @@ jobs:
         with:
           name: browser-server-log
           path: storage/logs/
+
+  browsers:
+    name: Playwright ${{ matrix.browser }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, intl, gd, zip, pdo_sqlite, sqlite3, fileinfo, bcmath, curl, xml
+          coverage: none
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install PHP dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Prepare local environment and database
+        run: |
+          cp .env.example .env
+          sed -i 's/^APP_ENV=.*/APP_ENV=local/' .env
+          sed -i 's/^OTP_DEV_CODE=.*/OTP_DEV_CODE=123456/' .env
+          php artisan key:generate
+          touch database/database.sqlite
+          DB_CONNECTION=sqlite DB_DATABASE="$PWD/database/database.sqlite" APP_ENV=local php artisan migrate:fresh --seed --force
+
+      - name: Start application
+        run: |
+          php artisan serve --host=127.0.0.1 --port=8000 > storage/logs/browser-server.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/ > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          cat storage/logs/browser-server.log
+          exit 1
+
+      - name: Install Playwright browser
+        run: |
+          npm install --no-save @playwright/test
+          npx playwright install --with-deps ${{ matrix.browser }}
+
+      - name: Run browser smoke tests
+        run: npx playwright test tests/Browser/e2e.spec.mjs --browser=${{ matrix.browser }} --reporter=line
+
+      - name: Upload application log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-server-log-${{ matrix.browser }}
+          path: storage/logs/

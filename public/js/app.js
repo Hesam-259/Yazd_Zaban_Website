@@ -225,40 +225,115 @@
   var recStatus = document.querySelector('[data-recorder-status]');
   var audioInput = document.getElementById('audio-input');
   var audioPreview = document.getElementById('audio-preview');
-  var recorder = null, chunks = [], stream = null;
+  var recorder = null, chunks = [], stream = null, previewUrl = null, recording = false, submitting = false;
+  var mimeExtensions = {
+    'audio/webm': 'webm',
+    'audio/ogg': 'ogg',
+    'audio/mp4': 'm4a',
+    'audio/mpeg': 'mp3',
+    'audio/wav': 'wav',
+    'audio/x-wav': 'wav'
+  };
+  function canonicalMime(type) {
+    return String(type || '').toLowerCase().split(';')[0].trim();
+  }
+  function releaseRecorderStream() {
+    if (stream) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      stream = null;
+    }
+  }
+  function preferredRecorderMime() {
+    if (!window.MediaRecorder || typeof window.MediaRecorder.isTypeSupported !== 'function') return '';
+    var candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/ogg', 'audio/mp4'];
+    for (var i = 0; i < candidates.length; i++) {
+      try { if (window.MediaRecorder.isTypeSupported(candidates[i])) return candidates[i]; } catch (e) {}
+    }
+    return '';
+  }
   if (recStart && recStop && audioInput && navigator.mediaDevices && window.MediaRecorder) {
     recStart.addEventListener('click', function () {
+      if (recording || stream) return;
+      recStart.disabled = true;
       navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
-        stream = s; chunks = []; recorder = new MediaRecorder(s);
-        recorder.ondataavailable = function (ev) { if (ev.data.size > 0) chunks.push(ev.data); };
+        stream = s; chunks = []; recording = true;
+        var preferred = preferredRecorderMime();
+        try {
+          recorder = preferred ? new MediaRecorder(s, { mimeType: preferred }) : new MediaRecorder(s);
+        } catch (e) {
+          recorder = new MediaRecorder(s);
+        }
+        recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+        recorder.onerror = function () {
+          recording = false;
+          releaseRecorderStream();
+          recorder = null;
+          recStart.disabled = false; recStop.disabled = true;
+          if (recStatus) recStatus.textContent = 'Recording failed. Please choose an audio file instead.';
+        };
         recorder.onstop = function () {
-          var type = recorder.mimeType || 'audio/webm';
-          var ext = type.indexOf('mp4') !== -1 ? 'm4a' : 'webm';
+          if (!recording) return;
+          recording = false;
+          var type = canonicalMime(recorder && recorder.mimeType) || canonicalMime(preferred) || 'audio/webm';
+          var ext = mimeExtensions[type] || 'webm';
           var blob = new Blob(chunks, { type: type });
+          chunks = [];
+          releaseRecorderStream();
+          recorder = null;
+          recStart.disabled = false; recStop.disabled = true;
+          if (!blob.size) {
+            if (recStatus) recStatus.textContent = 'No audio was recorded. Please try again.';
+            return;
+          }
           try {
             var dt = new DataTransfer();
             dt.items.add(new File([blob], 'recording.' + ext, { type: type }));
             audioInput.files = dt.files;
             if (recStatus) recStatus.textContent = '✓ ' + (blob.size / 1024).toFixed(0) + ' KB';
-            if (audioPreview) { audioPreview.src = URL.createObjectURL(blob); audioPreview.hidden = false; }
+            if (audioPreview) {
+              if (previewUrl) URL.revokeObjectURL(previewUrl);
+              previewUrl = URL.createObjectURL(blob);
+              audioPreview.src = previewUrl;
+              audioPreview.hidden = false;
+            }
           } catch (e) {
             if (recStatus) recStatus.textContent = 'Browser cannot attach the recording. Please choose an audio file instead.';
           }
-          if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
         };
         recorder.start();
-        recStart.disabled = true; recStop.disabled = false;
+        recStop.disabled = false;
         if (recStatus) recStatus.textContent = 'Recording…';
       }).catch(function () {
+        stream = null; recording = false;
+        recStart.disabled = false; recStop.disabled = true;
         if (recStatus) recStatus.textContent = 'Microphone access was not allowed.';
       });
     });
     recStop.addEventListener('click', function () {
-      if (recorder && recorder.state !== 'inactive') recorder.stop();
-      recStart.disabled = false; recStop.disabled = true;
+      recStop.disabled = true;
+      if (recorder && recorder.state !== 'inactive') {
+        try { recorder.stop(); } catch (e) { releaseRecorderStream(); recording = false; recorder = null; recStart.disabled = false; }
+      } else {
+        releaseRecorderStream(); recording = false; recorder = null; recStart.disabled = false;
+      }
+    });
+    var recForm = audioInput.closest('form');
+    if (recForm) {
+      recForm.addEventListener('submit', function (ev) {
+        if (submitting) { ev.preventDefault(); return; }
+        if (recording) { ev.preventDefault(); if (recStatus) recStatus.textContent = 'Stop recording before submitting.'; return; }
+        submitting = true;
+        var submit = recForm.querySelector('button[type="submit"]');
+        if (submit) submit.disabled = true;
+      });
+    }
+    window.addEventListener('beforeunload', function () {
+      releaseRecorderStream();
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
     });
   } else if (recStart) {
     recStart.disabled = true;
+    if (recStop) recStop.disabled = true;
     if (recStatus) recStatus.textContent = 'Recording is not supported in this browser. Upload an audio file instead.';
   }
 

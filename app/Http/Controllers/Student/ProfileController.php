@@ -77,7 +77,7 @@ class ProfileController extends Controller
                 } catch (Throwable) {
                     // Shared or referenced files stay in place.
                 }
-            } elseif (! User::query()->where('id', '!=', $user->id)->where('avatar_path', $oldAvatar)->exists()) {
+            } elseif (! $media->isPathInUse($oldAvatar)) {
                 Storage::disk('public')->delete($oldAvatar);
             }
         }

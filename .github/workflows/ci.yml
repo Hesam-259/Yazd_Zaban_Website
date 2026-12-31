@@ -130,6 +130,9 @@ jobs:
       - name: Fresh migration and seed on database engine
         run: php artisan migrate:fresh --seed --force
 
+      - name: Run real multi-process concurrency checks
+        run: php tests/Concurrency/run.php
+
       - name: Run tests on database engine
         run: php artisan test
 

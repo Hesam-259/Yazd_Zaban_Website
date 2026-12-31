@@ -75,32 +75,77 @@ class CourseController extends Controller
         $data = $this->validated($request, $course);
         $becomesPaid = (int) $course->finalPrice() <= 0
             && ((int) ($data['sale_price'] ?? 0) > 0 || (int) ($data['price'] ?? 0) > 0);
-        if ($becomesPaid) {
-            $this->protectExistingCourseContent($course);
+        if (! $becomesPaid) {
+            $course->update($data);
+            AuditService::log('admin.courses.update', $course);
+
+            return redirect()->route('admin.courses.index')->with('status', __('Saved.'));
         }
-        $course->update($data);
-        AuditService::log('admin.courses.update', $course);
+
+        $stagedPaths = [];
+        try {
+            DB::transaction(function () use ($course, $data, &$stagedPaths) {
+                $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
+                $actuallyBecomesPaid = (int) $locked->finalPrice() <= 0
+                    && ((int) ($data['sale_price'] ?? 0) > 0 || (int) ($data['price'] ?? 0) > 0);
+                if (! $actuallyBecomesPaid) {
+                    $locked->update($data);
+
+                    return;
+                }
+
+                $this->protectExistingCourseContent($locked, $stagedPaths);
+                $locked->update($data);
+
+                // Public copies are removed only after every private copy is verified and
+                // every database reference is updated inside this transaction.
+                foreach (array_unique($stagedPaths) as $path) {
+                    if (! app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced($path)) {
+                        throw ValidationException::withMessages(['price' => __('Could not remove an old public media copy.')]);
+                    }
+                }
+                AuditService::log('admin.courses.update', $locked, ['became_paid' => true]);
+            });
+        } catch (\Throwable $e) {
+            // Filesystem deletes cannot roll back. Restore public copies so a failed
+            // conversion leaves the course usable and retryable.
+            $privatizer = app(ProtectedFilePrivatizer::class);
+            foreach (array_unique($stagedPaths) as $path) {
+                $privatizer->restorePublicCopy($path);
+            }
+            if ($e instanceof ValidationException) {
+                throw $e;
+            }
+            throw ValidationException::withMessages(['price' => __('Could not protect course media. No changes were saved.')]);
+        }
 
         return redirect()->route('admin.courses.index')->with('status', __('Saved.'));
     }
 
-    /** When a free course becomes paid, move all non-preview media to private storage or abort. */
-    private function protectExistingCourseContent(Course $course): void
+    /**
+     * Stage all non-preview course media to private storage while holding the course lock.
+     * No public file is deleted and no database row is changed until every copy verifies.
+     *
+     * @param  array<int, string>  $stagedPaths
+     */
+    private function protectExistingCourseContent(Course $course, array &$stagedPaths): void
     {
         $privatizer = app(ProtectedFilePrivatizer::class);
         $targets = [];
-        foreach (Lesson::query()->where('course_id', $course->id)->where('is_free_preview', false)->get() as $lesson) {
-            foreach (['media_url', 'attachment_path'] as $field) {
-                if (! empty($lesson->{$field})) {
-                    $targets[] = ['table' => 'lessons', 'id' => $lesson->id, 'field' => $field, 'path' => $lesson->{$field}];
+        foreach (Lesson::query()->where('course_id', $course->id)->orderBy('id')->lockForUpdate()->get() as $lesson) {
+            if (! $lesson->is_free_preview) {
+                foreach (['media_url', 'attachment_path'] as $field) {
+                    if (! empty($lesson->{$field})) {
+                        $targets[] = ['table' => 'lessons', 'id' => $lesson->id, 'field' => $field, 'path' => $lesson->{$field}];
+                    }
                 }
             }
         }
-        foreach (Exercise::query()->where('course_id', $course->id)->get() as $exercise) {
+        foreach (Exercise::query()->where('course_id', $course->id)->orderBy('id')->lockForUpdate()->get() as $exercise) {
             if (! empty($exercise->media_url)) {
                 $targets[] = ['table' => 'exercises', 'id' => $exercise->id, 'field' => 'media_url', 'path' => $exercise->media_url];
             }
-            foreach ($exercise->questions()->get() as $question) {
+            foreach ($exercise->questions()->orderBy('id')->lockForUpdate()->get() as $question) {
                 foreach (['image_path', 'audio_url'] as $field) {
                     if (! empty($question->{$field})) {
                         $targets[] = ['table' => 'questions', 'id' => $question->id, 'field' => $field, 'path' => $question->{$field}];
@@ -108,16 +153,21 @@ class CourseController extends Controller
                 }
             }
         }
+
         $normalized = [];
         foreach ($targets as $target) {
-            $result = $privatizer->privatizeReference($target['path'], ['table' => $target['table'], 'id' => $target['id']]);
+            $result = $privatizer->stageReference($target['path']);
             if (! $result['ok']) {
                 throw ValidationException::withMessages(['price' => $result['message']]);
             }
-            $normalized[] = [$target['table'], $target['id'], $target['field'], $result['path']];
+            if ($result['path'] !== null) {
+                $normalized[] = [$target['table'], $target['id'], $target['field'], $result['path']];
+                $stagedPaths[] = $result['path'];
+            }
         }
         foreach ($normalized as [$table, $id, $field, $path]) {
             DB::table($table)->where('id', $id)->update([$field => $path]);
+            $privatizer->updateMediaAsset($path);
         }
     }
 
@@ -293,10 +343,10 @@ class CourseController extends Controller
     public function storeLesson(Request $request, Course $course)
     {
         $data = $this->validatedLesson($request, $course);
-        $this->protectLessonReferences($course, $data);
         $chapterId = $request->input('chapter_id');
         DB::transaction(function () use ($course, $chapterId, $data) {
             $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $this->protectLessonReferences($locked, $data);
             if ($chapterId) {
                 abort_unless($locked->chapters()->where('id', $chapterId)->exists(), 422);
                 $data['chapter_id'] = $chapterId;
@@ -321,18 +371,18 @@ class CourseController extends Controller
     {
         abort_unless($lesson->course_id === $course->id, 404);
         $data = $this->validatedLesson($request, $course);
-        $this->protectLessonReferences($course, $data, (int) $lesson->id);
         $chapterId = $request->input('chapter_id');
-        if ($chapterId) {
-            abort_unless($course->chapters()->where('id', $chapterId)->exists(), 422);
-            $data['chapter_id'] = $chapterId;
-        } else {
-            $data['chapter_id'] = null;
-        }
-        DB::transaction(function () use ($course, $lesson, $data) {
+        DB::transaction(function () use ($course, $lesson, $data, $chapterId) {
             // Same lock order as progress/attempt creation: course -> lesson.
             $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
             $lockedLesson = Lesson::query()->where('course_id', $lockedCourse->id)->lockForUpdate()->findOrFail($lesson->id);
+            $this->protectLessonReferences($lockedCourse, $data, (int) $lockedLesson->id);
+            if ($chapterId) {
+                abort_unless($lockedCourse->chapters()->where('id', $chapterId)->exists(), 422);
+                $data['chapter_id'] = $chapterId;
+            } else {
+                $data['chapter_id'] = null;
+            }
             $lockedLesson->update($data);
             $lockedCourse->update(['duration_minutes' => (int) $lockedCourse->lessons()->sum('duration_minutes')]);
             AuditService::log('admin.lessons.update', $lockedLesson, ['course_id' => $lockedCourse->id]);

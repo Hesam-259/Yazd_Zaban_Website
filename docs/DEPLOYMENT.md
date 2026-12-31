@@ -10,7 +10,9 @@ This guide covers shared hosting with cPanel or a similar panel. The app has no 
 - A database: MySQL 8 or MariaDB 10.6+ is recommended; SQLite works for small sites.
 - HTTPS certificate (Let's Encrypt through the panel).
 
-## 2. Upload and install
+## 2. Fresh installation
+
+Use this section only for a new installation with an empty database. Existing installations must follow section 6 instead and must not replace `.env` or regenerate `APP_KEY`.
 
 1. Upload the project files to a folder outside `public_html` if possible, for example `~/yazd-zaban`. Point the domain document root to `~/yazd-zaban/public`.
    If the host does not let you move the document root, put the app above `public_html` and copy the contents of `public/` into `public_html`. Then edit `public_html/index.php` so the two `require` paths point to `../yazd-zaban/vendor/autoload.php` and `../yazd-zaban/bootstrap/app.php`.
@@ -102,11 +104,11 @@ All database amounts are in Toman. `ZarinpalGateway` converts to Rial (x10) for 
 
 ## 4.3 Private files and OTP/registration policy
 
-- Paid resource files, protected lesson/exercise/question media and lesson attachments live on the private `local` disk. Lesson, exercise and question media are served only through `/media/protected/{type}/{id}/{field}`, which checks entitlement per request and supports HTTP Range/206 with `private, no-store` headers. Migrations `2026_01_01_001200_privatize_protected_files` and `2026_01_01_001400_remove_legacy_public_protected_files` copy legacy public files to `storage/app/private/...`, compare SHA-256 hashes and delete each public original only after a verified match. When a free resource or course becomes paid, the admin update moves its local public media to private storage, verifies SHA-256, keeps shared public files, and aborts the update if protection fails. The pass is repeatable. Conflicts, missing files, skipped paths and failures are logged and block the migration. Before deploying legacy media, run `php artisan media:privatize --dry-run`, resolve every issue it lists, then run `php artisan migrate --force`. Check that the web server serves nothing directly from `storage/app`.
+- Paid resource files, protected lesson/exercise/question media and lesson attachments live on the private `local` disk. Lesson, exercise and question media are served only through `/media/protected/{type}/{id}/{field}`, which checks entitlement per request and supports HTTP Range/206 with `private, no-store` headers. Migrations `2026_01_01_001200_privatize_protected_files` and `2026_01_01_001400_remove_legacy_public_protected_files` copy legacy public files to `storage/app/private/...`, compare SHA-256 hashes and delete each public original only after a verified match. When a free resource or course becomes paid, the admin update locks the course, stages copies for all non-preview media, verifies every SHA-256 copy, updates database references, and only then removes old public copies. Shared public files are detected by exact normalized path, never by basename or SQL `LIKE`. Lesson, exercise, question and resource writes take the same course lock order. If any step fails, the transaction rolls back and the old public copies are restored so the operator can fix the file and retry safely. The pass is repeatable. Conflicts, missing files, skipped paths and failures are logged and block the migration. Before deploying legacy media, run `php artisan media:privatize --dry-run`, resolve every issue it lists, then run `php artisan migrate --force`. Check that the web server serves nothing directly from `storage/app`.
 - Paid resource detail pages show only teaser text to unauthorized visitors. Admin resource forms now include a course selector; paid resources without a course are admin-only. Paid lessons, resources, exercises and question media reject public external URLs in admin validation; student views hide any legacy external URL on paid content. Free previews and free resources can still use public external media.
 - The media library stores images on the public disk by default, and audio/video/documents on the private disk. Choose visibility explicitly on upload.
 - OTP codes are hashed with an encrypted delivery payload saved before the SMS call. Delivery failures are retried by `otp:deliver` with bounded backoff; codes are never logged. OTP codes are consumed atomically and never returned in production. `OTP_DEV_CODE` is ignored in production. The hourly send quota is not reset by a successful login. `registration_open=0` blocks new accounts after OTP proof but allows existing users to log in; the OTP is not consumed when registration is closed or the account is disabled.
-- The service worker (cache `yz-shell-v5`) uses `X-Public-Cache: 1` as a positive cache marker. Authenticated responses send `X-Private-Response: 1` and `Cache-Control: private, no-store`. `/media/protected` is always private. The offline page is static HTML with no CSRF token or user data. Do not remove these headers.
+- The service worker (shell cache `yz-shell-v6`, public page cache `yz-public-v6`) uses `X-Public-Cache: 1` as a positive cache marker. Authenticated responses send `X-Private-Response: 1` and `Cache-Control: private, no-store`. `/media/protected` is always private. The offline page is static HTML with no CSRF token or user data. Do not remove these headers.
 - Production CSP uses a per-response nonce for inline scripts (`script-src 'self' 'nonce-…'`, no `unsafe-inline` for scripts). Inline JSON-LD and the theme script carry the nonce. Do not add un-nonced inline scripts or inline event handlers.
 
 ## 4.4 PHP and database compatibility
@@ -123,7 +125,9 @@ Back up these three items on a schedule:
 
 Keep backups off the server. Test a restore at least once.
 
-## 6. Updates
+## 6. Existing installation upgrade
+
+Never replace `.env` on an existing installation and never run `php artisan key:generate` during an upgrade. Keep the current `.env` and `APP_KEY`. Do not delete uploads or production data.
 
 Take a database backup before any update. On a production upgrade, first run the read-only media check and resolve every reported issue:
 
@@ -147,6 +151,15 @@ php artisan view:cache
 
 If `php artisan migrate --force` fails on MySQL after partial DDL, fix the reported rows/files (do not delete payment, enrollment, attempt or certificate history), then run `php artisan migrate --force` again. Also run `php artisan media:privatize` after deployment to confirm `unresolved=0`. If the deployment fails, restore the backup database and `storage/app` archive, then keep maintenance mode on until the schema and files agree.
 
+### 6.1 Recovery and rollback
+
+1. Put the site in maintenance mode: `php artisan down`.
+2. Restore the pre-upgrade database backup and the `storage/app` archive taken before the update.
+3. Check out the previous application release code and run `composer install --no-dev --optimize-autoloader`.
+4. Clear stale caches with `php artisan optimize:clear`, then rebuild config/route/view caches.
+5. Verify `php artisan migrate:status`, the media check and the login page before running `php artisan up`.
+6. Do not reverse new migrations destructively while real data exists. Keep the old database backup until the restored release is confirmed healthy.
+
 Scheduler and cache requirements: add the cron entry in section 4. Use a shared database or file cache store (`CACHE_STORE=database` or `file`) so `withoutOverlapping()` locks work across multiple PHP workers. If you run multiple application servers, point all of them to the same database and shared cache; do not use per-process array cache. Check `php artisan schedule:list` after deployment.
 
 ## 7. Security checklist
@@ -166,9 +179,9 @@ Scheduler and cache requirements: add the cron entry in section 4. Use a shared 
 ## 8. Known limitations
 
 - Certificates are HTML pages with print styles. There is no PDF generator. The student or admin uses the browser print dialog to save a PDF.
-- Browser smoke tests run in GitHub Actions with Playwright Chromium (`.github/workflows/browser.yml`). They cover desktop and mobile layouts, RTL/LTR, OTP login, public pages, placement, student/teacher/admin pages, logout and basic PWA checks. They do not cover every admin form or a full PWA account-switch/offline flow. Check the latest Actions run for the exact result.
+- Browser smoke tests run in GitHub Actions with Playwright on Chromium, Firefox and WebKit (`.github/workflows/browser.yml`). They cover desktop and mobile layouts, RTL/LTR, OTP login, public pages, placement, student/teacher/admin pages, media progress, recorder MIME/extension behavior, logout and PWA cache/account-switch checks. They do not cover every admin form. Check the latest Actions run for the exact result.
 - No real SMS, payment or email flow was tested against live provider accounts. Zarinpal sandbox, Kavenegar and SMTP were not run here. Those flows need real credentials and a sandbox or small live check after setup.
-- MySQL 8 and MariaDB 10.11 are tested in GitHub Actions with fresh migrations, seed and the full PHP test suite. This build environment has no local MySQL/MariaDB server. Before launch, run `php artisan migrate --force` on a staging copy of the production database and check the schema audit with `php artisan tinker --execute="dump(\\App\\Support\\ProductionSchema::audit());"`. Multi-connection concurrency races are protected by database transactions, row locks and unique constraints but are not exercised by a multi-process test. The integrity migrations fail loudly when orphan rows or foreign-key failures exist; resolve the listed rows, then migrate again. Do not delete real data without a backup.
+- MySQL 8 and MariaDB 10.11 are tested in GitHub Actions with fresh migrations, seed, the full PHP test suite and the multi-process `tests/Concurrency/run.php` checks. Those checks use separate PHP processes and MySQL connections for payment callbacks, refunds, progress, exercise submission and certificate issuance. This build environment has no local MySQL/MariaDB server. Before launch, run `php artisan migrate --force` on a staging copy of the production database and check the schema audit with `php artisan tinker --execute="dump(\\App\\Support\\ProductionSchema::audit());"`. The integrity migrations fail loudly when orphan rows or foreign-key failures exist; resolve the listed rows, then migrate again. Do not delete real data without a backup.
 - The scheduler and queue need cron. Without cron, scheduled tasks do not run.
 
 
@@ -178,3 +191,8 @@ Scheduler and cache requirements: add the cron entry in section 4. Use a shared 
 - Writing, speaking and pronunciation submissions store `cycle_id`, `prompt_media_url` and `exercise_version`. Completion requires a graded submission scoring at least 60 for productive exercises in the current cycle. Regrading recalculates completion and revokes a certificate if requirements are no longer met.
 - Required exercises in active cycles cannot be unpublished, deleted, moved or type-changed. Active attempts also remain gradeable from immutable question snapshots.
 - Payment verification attempts are bounded for both OK and non-OK browser callbacks; exhausted attempts move to `reconciliation_required` and notify administrators. Admin `verify` always asks the provider API.
+- `certificates:reconcile` scans all eligible rows with `chunkById` (default 500 per chunk) and an optional `--limit` for bounded runs. It is idempotent and reports scanned, issued and failed counts.
+- Exercise attempts require verified private media snapshots. A missing, invalid or uncopyable local media file blocks attempt creation with a validation error; a corrupted content-addressed snapshot is replaced and SHA-256 verified.
+- Speaking recordings choose a supported `MediaRecorder` MIME type, derive the extension from the detected MIME type, stop microphone tracks on stop/error and prevent duplicate submission. The server validates detected MIME type and stores a canonical extension.
+- Lesson progress is cycle-scoped and serialized per user/course/lesson. Credited watch time is capped by server elapsed time (one small first-report grace), stale/out-of-order reports cannot lower progress, and seeking/buffering/hidden tabs add no credit. Browser telemetry cannot cryptographically prove real viewing: a logged-in user can simulate plausible heartbeats over real time. Completion also requires graded exercises when enabled, and all completion checks run on the server.
+- Certificate policy: a failed regrade revokes an active certificate and records the reason. A later passing regrade restores completion eligibility, but a revoked certificate stays revoked for the same cycle as an audit record; only a new completed cycle can issue a new certificate with a new code. Administrators can revoke certificates, and old verification codes remain invalid after revocation.
