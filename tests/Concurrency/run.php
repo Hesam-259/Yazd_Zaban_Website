@@ -135,6 +135,28 @@ try {
     $failures[] = 'refund race: '.$e->getMessage();
 }
 
+// 2b. Two refunds cannot both be marked processed above the paid amount.
+try {
+    $student = User::where('phone', '09120000002')->firstOrFail();
+    $course = Course::where('slug', 'b2-fluency')->firstOrFail();
+    $order = Order::where('user_id', $student->id)->where('orderable_type', Course::class)->where('orderable_id', $course->id)->where('status', 'paid')->firstOrFail();
+    $amount = intdiv((int) $order->total_amount * 2, 3);
+    $first = Refund::create(['order_id' => $order->id, 'requested_by' => $student->id, 'amount' => $amount, 'reason' => 'Concurrency process A', 'status' => 'processing']);
+    $second = Refund::create(['order_id' => $order->id, 'requested_by' => $student->id, 'amount' => $amount, 'reason' => 'Concurrency process B', 'status' => 'processing']);
+    $out = runWorkers(
+        'refund_process',
+        ['refund_id' => $first->id, 'reference' => 'REF-A'],
+        ['refund_id' => $second->id, 'reference' => 'REF-B'],
+    );
+    $okCount = count(array_filter($out, fn ($r) => $r['ok'] ?? false));
+    check($okCount === 1, 'Expected exactly one processed refund to succeed: '.json_encode($out));
+    $processed = Refund::where('order_id', $order->id)->where('status', 'processed')->orderBy('id')->pluck('amount')->sum();
+    check($processed <= (int) $order->total_amount, 'Processed refunds over-allocated.');
+    echo "PASS refund processing race\n";
+} catch (Throwable $e) {
+    $failures[] = 'refund processing race: '.$e->getMessage();
+}
+
 // 3. Two concurrent progress reports must not multiply credited time.
 try {
     $student = User::where('phone', '09120000002')->firstOrFail();

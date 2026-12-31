@@ -9,6 +9,7 @@ use App\Models\Course;
 use App\Models\Exercise;
 use App\Models\Lesson;
 use App\Models\Order;
+use App\Models\Refund;
 use App\Models\User;
 use App\Services\CertificateService;
 use App\Services\EnrollmentService;
@@ -67,6 +68,16 @@ try {
             );
 
             return ['refund_id' => $refund->id];
+        })(),
+        'refund_process' => (function () use ($args) {
+            $refund = app(PaymentService::class)->updateRefund(
+                Refund::query()->findOrFail((int) $args['refund_id']),
+                'processed',
+                null,
+                (string) $args['reference'],
+            );
+
+            return ['refund_id' => $refund->id, 'status' => $refund->status];
         })(),
         'progress' => (function () use ($args) {
             $progress = app(EnrollmentService::class)->recordProgress(

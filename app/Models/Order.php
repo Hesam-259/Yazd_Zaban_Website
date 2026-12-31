@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\DB;
 
 class Order extends Model
 {
@@ -26,10 +27,15 @@ class Order extends Model
     public function refundableAmount(): int
     {
         // Reserve money for processed refunds and for outstanding requests that can still
-        // become payable, so concurrent requests cannot over-allocate the paid amount.
-        $allocated = (int) $this->refunds()
+        // become payable. Inside a transaction use a locking current read so MySQL
+        // REPEATABLE READ snapshots cannot hide a refund committed by a concurrent worker.
+        $query = $this->refunds()
             ->whereIn('status', ['requested', 'approved', 'processing', 'processed'])
-            ->sum('amount');
+            ->orderBy('id');
+        if (DB::transactionLevel() > 0) {
+            $query->lockForUpdate();
+        }
+        $allocated = (int) $query->pluck('amount')->sum();
 
         return max(0, (int) $this->total_amount - $allocated);
     }
