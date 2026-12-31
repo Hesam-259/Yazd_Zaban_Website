@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Teacher;
 use App\Http\Controllers\Controller;
 use App\Models\Submission;
 use App\Services\AuditService;
+use App\Services\EnrollmentService;
 use App\Services\NotificationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -76,6 +77,12 @@ class SubmissionController extends Controller
 
             return $locked->refresh();
         });
+
+        $submission->load('exercise.course');
+        $course = $submission->course ?? $submission->exercise?->course;
+        if ($course && $submission->cycle_id && $submission->user) {
+            app(EnrollmentService::class)->refreshCompletion($submission->user, $course);
+        }
 
         app(NotificationService::class)->send(
             $submission->user,

@@ -140,3 +140,146 @@ test.describe('student, teacher and administrator workflows', () => {
     await context.close();
   });
 });
+
+
+function wavDataUrl(seconds) {
+  const sampleRate = 8000;
+  const samples = Math.floor(sampleRate * seconds);
+  const size = 44 + samples;
+  const b = Buffer.alloc(size);
+  b.write('RIFF', 0); b.writeUInt32LE(size - 8, 4); b.write('WAVE', 8);
+  b.write('fmt ', 12); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(sampleRate, 24); b.writeUInt32LE(sampleRate, 28); b.writeUInt16LE(1, 32); b.writeUInt16LE(8, 34);
+  b.write('data', 36); b.writeUInt32LE(samples, 40);
+  for (let i = 0; i < samples; i++) b[44 + i] = 128;
+  return 'data:audio/wav;base64,' + b.toString('base64');
+}
+
+test.describe('media progress and PWA isolation', () => {
+  test('nested audio playback reports real progress, not seek or buffer time, and survives refresh', async ({ browser }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await login(page, '09120000002');
+
+    await page.goto(`${BASE}/courses/b1-foundation`);
+    const enroll = page.locator('form[action$="/courses/b1-foundation/enroll"] button[type="submit"]');
+    if (await enroll.count()) {
+      await enroll.click();
+      await page.waitForURL(/\/learn\/b1-foundation/);
+    }
+    await page.goto(`${BASE}/learn/b1-foundation`);
+    const href = await page.locator('.lesson-row a').nth(1).getAttribute('href');
+    expect(href).toContain('/learn/b1-foundation/lessons/');
+
+    const wav = wavDataUrl(5);
+    await page.route('**/learn/b1-foundation/lessons/*', async (route) => {
+      if (route.request().resourceType() !== 'document') return route.continue();
+      const response = await route.fetch();
+      let body = await response.text();
+      body = body.replace(/(<div data-progress-url="[^"]*"[^>]*>)/, (m) => m + `<audio id="fixture-audio" controls preload="auto" src="${wav}"></audio>`);
+      await route.fulfill({ response, body });
+    });
+
+    await page.goto(`${BASE}${href}`);
+    const audio = page.locator('#fixture-audio');
+    await expect(audio).toHaveCount(1);
+
+    // Play inside the nested player. Muted autoplay is allowed by Chromium.
+    const firstRequest = page.waitForRequest((r) => r.method() === 'POST' && r.url().includes('/progress'));
+    await page.evaluate(async () => {
+      const a = document.querySelector('#fixture-audio');
+      a.muted = true;
+      await a.play();
+    });
+    await page.waitForTimeout(1400);
+    await page.evaluate(() => document.querySelector('#fixture-audio').pause());
+    const firstPayload = JSON.parse((await firstRequest).postData());
+    expect(firstPayload.watched_seconds).toBeGreaterThanOrEqual(1);
+    expect(firstPayload.watched_seconds).toBeLessThanOrEqual(4);
+    expect(firstPayload.last_position).toBeGreaterThanOrEqual(1);
+
+    // Refresh preserves server-recorded watched time and starting position.
+    await page.reload();
+    await expect(page.locator('#fixture-audio')).toHaveCount(1);
+    const savedWatched = Number(await page.locator('[data-progress-url]').getAttribute('data-watched-seconds'));
+    expect(savedWatched).toBeGreaterThanOrEqual(1);
+    const startPosition = Number(await page.locator('#fixture-audio').getAttribute('data-start-position'));
+    expect(startPosition).toBeGreaterThanOrEqual(1);
+
+    // Seeking forward must not add the seeked distance to watched time.
+    const seekRequest = page.waitForRequest((r) => r.method() === 'POST' && r.url().includes('/progress'));
+    await page.evaluate(async () => {
+      const a = document.querySelector('#fixture-audio');
+      a.muted = true;
+      await a.play();
+    });
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      const a = document.querySelector('#fixture-audio');
+      a.currentTime = 4;
+      a.dispatchEvent(new Event('seeking'));
+    });
+    await page.waitForTimeout(150);
+    await page.evaluate(() => document.querySelector('#fixture-audio').pause());
+    const seekPayload = JSON.parse((await seekRequest).postData());
+    expect(seekPayload.watched_seconds - savedWatched).toBeLessThanOrEqual(2);
+
+    // Stalled/buffering time is not counted.
+    const beforeBuffer = Number(await page.locator('[data-progress-url]').getAttribute('data-watched-seconds'));
+    const bufferRequest = page.waitForRequest((r) => r.method() === 'POST' && r.url().includes('/progress'));
+    await page.evaluate(async () => {
+      const a = document.querySelector('#fixture-audio');
+      a.currentTime = 0;
+      a.muted = true;
+      await a.play();
+      a.dispatchEvent(new Event('waiting'));
+    });
+    await page.waitForTimeout(1200);
+    await page.evaluate(() => document.querySelector('#fixture-audio').pause());
+    const bufferPayload = JSON.parse((await bufferRequest).postData());
+    expect(bufferPayload.watched_seconds - beforeBuffer).toBeLessThanOrEqual(2);
+
+    // A forged client request cannot complete the 10-minute lesson immediately.
+    const csrf = await page.locator('meta[name="csrf-token"]').getAttribute('content');
+    const forged = await context.request.post(`${BASE}${href}/progress`, {
+      headers: { 'X-CSRF-TOKEN': csrf, Accept: 'application/json' },
+      form: { watched_seconds: '9999', last_position: '9999' },
+    });
+    const forgedJson = await forged.json();
+    expect(forgedJson.completed).toBe(false);
+    expect(forgedJson.watched_seconds).toBeLessThan(20);
+    await context.close();
+  });
+
+  test('logout clears account/public page caches but keeps the offline shell, then another account logs in', async ({ browser }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(`${BASE}/`);
+    await page.evaluate(async () => { if ('serviceWorker' in navigator) await navigator.serviceWorker.ready; });
+    await page.goto(`${BASE}/courses`);
+    await page.waitForTimeout(500);
+
+    await login(page, '09120000002');
+    await expect(page.locator('body')).toContainText('داشبورد');
+    const privateCached = await page.evaluate(async () => (await caches.match('/dashboard')) !== undefined);
+    expect(privateCached).toBe(false);
+
+    await page.goto(`${BASE}/dashboard`);
+    await page.click('form[action$="/logout"] button[type="submit"]');
+    await expect(page).toHaveURL(`${BASE}/`);
+    await page.waitForTimeout(800);
+
+    const keys = await page.evaluate(() => caches.keys());
+    expect(keys).toContain('yz-shell-v6');
+    expect(keys).not.toContain('yz-public-v6');
+    const offlineCached = await page.evaluate(async () => (await caches.match('/offline')) !== undefined);
+    expect(offlineCached).toBe(true);
+    const accountACached = await page.evaluate(async () => (await caches.match('/dashboard')) !== undefined);
+    expect(accountACached).toBe(false);
+
+    await login(page, '09120000000');
+    const adminCached = await page.evaluate(async () => (await caches.match('/admin')) !== undefined);
+    expect(adminCached).toBe(false);
+    await context.close();
+  });
+});

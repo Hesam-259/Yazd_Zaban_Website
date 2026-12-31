@@ -18,6 +18,7 @@ use App\Models\Payment;
 use App\Models\Submission;
 use App\Models\User;
 use App\Services\AuditService;
+use App\Services\ProtectedFilePrivatizer;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -71,10 +72,73 @@ class CourseController extends Controller
 
     public function update(Request $request, Course $course)
     {
-        $course->update($this->validated($request, $course));
+        $data = $this->validated($request, $course);
+        $becomesPaid = (int) $course->finalPrice() <= 0
+            && ((int) ($data['sale_price'] ?? 0) > 0 || (int) ($data['price'] ?? 0) > 0);
+        if ($becomesPaid) {
+            $this->protectExistingCourseContent($course);
+        }
+        $course->update($data);
         AuditService::log('admin.courses.update', $course);
 
         return redirect()->route('admin.courses.index')->with('status', __('Saved.'));
+    }
+
+    /** When a free course becomes paid, move all non-preview media to private storage or abort. */
+    private function protectExistingCourseContent(Course $course): void
+    {
+        $privatizer = app(ProtectedFilePrivatizer::class);
+        $targets = [];
+        foreach (Lesson::query()->where('course_id', $course->id)->where('is_free_preview', false)->get() as $lesson) {
+            foreach (['media_url', 'attachment_path'] as $field) {
+                if (! empty($lesson->{$field})) {
+                    $targets[] = ['table' => 'lessons', 'id' => $lesson->id, 'field' => $field, 'path' => $lesson->{$field}];
+                }
+            }
+        }
+        foreach (Exercise::query()->where('course_id', $course->id)->get() as $exercise) {
+            if (! empty($exercise->media_url)) {
+                $targets[] = ['table' => 'exercises', 'id' => $exercise->id, 'field' => 'media_url', 'path' => $exercise->media_url];
+            }
+            foreach ($exercise->questions()->get() as $question) {
+                foreach (['image_path', 'audio_url'] as $field) {
+                    if (! empty($question->{$field})) {
+                        $targets[] = ['table' => 'questions', 'id' => $question->id, 'field' => $field, 'path' => $question->{$field}];
+                    }
+                }
+            }
+        }
+        $normalized = [];
+        foreach ($targets as $target) {
+            $result = $privatizer->privatizeReference($target['path'], ['table' => $target['table'], 'id' => $target['id']]);
+            if (! $result['ok']) {
+                throw ValidationException::withMessages(['price' => $result['message']]);
+            }
+            $normalized[] = [$target['table'], $target['id'], $target['field'], $result['path']];
+        }
+        foreach ($normalized as [$table, $id, $field, $path]) {
+            DB::table($table)->where('id', $id)->update([$field => $path]);
+        }
+    }
+
+    /** Protect one lesson reference before content becomes non-preview on a paid course. */
+    private function protectLessonReferences(Course $course, array &$data, ?int $lessonId = null): void
+    {
+        $paid = (int) $course->finalPrice() > 0;
+        $willBePreview = (bool) ($data['is_free_preview'] ?? false);
+        if (! $paid || $willBePreview) {
+            return;
+        }
+        $privatizer = app(ProtectedFilePrivatizer::class);
+        foreach (['media_url', 'attachment_path'] as $field) {
+            if (! empty($data[$field])) {
+                $result = $privatizer->privatizeReference((string) $data[$field], ['table' => 'lessons', 'id' => (int) ($lessonId ?? 0)]);
+                if (! $result['ok']) {
+                    throw ValidationException::withMessages([$field => $result['message']]);
+                }
+                $data[$field] = $result['path'];
+            }
+        }
     }
 
     public function destroy(Course $course)
@@ -229,6 +293,7 @@ class CourseController extends Controller
     public function storeLesson(Request $request, Course $course)
     {
         $data = $this->validatedLesson($request, $course);
+        $this->protectLessonReferences($course, $data);
         $chapterId = $request->input('chapter_id');
         DB::transaction(function () use ($course, $chapterId, $data) {
             $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
@@ -256,6 +321,7 @@ class CourseController extends Controller
     {
         abort_unless($lesson->course_id === $course->id, 404);
         $data = $this->validatedLesson($request, $course);
+        $this->protectLessonReferences($course, $data, (int) $lesson->id);
         $chapterId = $request->input('chapter_id');
         if ($chapterId) {
             abort_unless($course->chapters()->where('id', $chapterId)->exists(), 422);
@@ -263,9 +329,14 @@ class CourseController extends Controller
         } else {
             $data['chapter_id'] = null;
         }
-        $lesson->update($data);
-        $course->update(['duration_minutes' => (int) $course->lessons()->sum('duration_minutes')]);
-        AuditService::log('admin.lessons.update', $lesson);
+        DB::transaction(function () use ($course, $lesson, $data) {
+            // Same lock order as progress/attempt creation: course -> lesson.
+            $lockedCourse = Course::query()->lockForUpdate()->findOrFail($course->id);
+            $lockedLesson = Lesson::query()->where('course_id', $lockedCourse->id)->lockForUpdate()->findOrFail($lesson->id);
+            $lockedLesson->update($data);
+            $lockedCourse->update(['duration_minutes' => (int) $lockedCourse->lessons()->sum('duration_minutes')]);
+            AuditService::log('admin.lessons.update', $lockedLesson, ['course_id' => $lockedCourse->id]);
+        });
 
         return redirect()->route('admin.courses.content', $course)->with('status', __('Saved.'));
     }

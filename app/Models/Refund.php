@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class Refund extends Model
 {
-    protected $fillable = ['order_id', 'requested_by', 'processed_by', 'amount', 'reason', 'status', 'processed_at'];
+    protected $fillable = ['order_id', 'requested_by', 'processed_by', 'amount', 'reason', 'status', 'reference', 'processed_at'];
 
     protected function casts(): array
     {

@@ -2,7 +2,8 @@
    A dynamic response is cached ONLY when the server sends X-Public-Cache: 1 and does
    not mark it private. Authenticated/personalized responses are never cached.
    `/offline` is a standalone static document with no CSRF token, user data or layout. */
-const CACHE = 'yz-shell-v5';
+const SHELL_CACHE = 'yz-shell-v6';
+const PAGE_CACHE = 'yz-public-v6';
 const SHELL = ['/offline', '/css/app.css', '/js/app.js', '/manifest.webmanifest', '/icons/icon-192.png', '/fonts/Vazirmatn-Regular.woff2', '/fonts/Vazirmatn-Bold.woff2'];
 
 const PUBLIC_PAGES = new Set([
@@ -20,7 +21,7 @@ const PRIVATE_PREFIXES = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE)
+    caches.open(SHELL_CACHE)
       // Cache each static asset independently. One missing asset must not break installation.
       .then((cache) => Promise.allSettled(SHELL.map((url) => cache.add(url))))
       .then(() => self.skipWaiting())
@@ -29,13 +30,19 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())
+    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== SHELL_CACHE && k !== PAGE_CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'CLEAR_CACHES') {
-    event.waitUntil(caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))));
+    // Logout purges every potentially user-specific/public page cache, but keeps the
+    // static shell so the offline page and public assets continue to work.
+    event.waitUntil(
+      caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== SHELL_CACHE).map((k) => caches.delete(k))))
+        .then(() => caches.open(SHELL_CACHE))
+        .then((cache) => Promise.allSettled(SHELL.map((url) => cache.add(url))))
+    );
   }
 });
 
@@ -69,7 +76,7 @@ function canStore(response) {
 function putIfAllowed(request, response) {
   if (!canStore(response)) return;
   const copy = response.clone();
-  caches.open(CACHE).then((c) => c.put(request, copy)).catch(() => {});
+  caches.open(PAGE_CACHE).then((c) => c.put(request, copy)).catch(() => {});
 }
 
 self.addEventListener('fetch', (event) => {

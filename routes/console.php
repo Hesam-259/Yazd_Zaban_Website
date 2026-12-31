@@ -13,5 +13,6 @@ Schedule::command('orders:expire')->everyMinute()->withoutOverlapping();
 Schedule::command('payments:recover')->everyMinute()->withoutOverlapping();
 Schedule::command('otp:deliver')->everyMinute()->withoutOverlapping();
 Schedule::command('otp:prune')->dailyAt('03:15')->withoutOverlapping();
+Schedule::command('certificates:reconcile')->hourly()->withoutOverlapping();
 Schedule::command('auth:clear-resets')->daily();
 Schedule::command('cache:prune-stale-tags')->hourly();

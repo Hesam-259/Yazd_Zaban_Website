@@ -10,6 +10,7 @@ use App\Models\Exercise;
 use App\Models\ExerciseAttempt;
 use App\Models\Lesson;
 use App\Models\LessonProgress;
+use App\Models\Submission;
 use App\Models\User;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -335,7 +336,19 @@ class EnrollmentService
                     ->whereNotNull('score')
                     ->orderByDesc('score')
                     ->first();
-                if (! $best || (float) $best->max_score <= 0 || ((float) $best->score / (float) $best->max_score) < 0.6) {
+                $attemptPassed = $best && (float) $best->max_score > 0
+                    && ((float) $best->score / (float) $best->max_score) >= 0.6;
+                // Writing, speaking and pronunciation tasks are stored as manual submissions.
+                $submissionPassed = Submission::query()
+                    ->where('exercise_id', $exerciseId)
+                    ->where('user_id', $user->id)
+                    ->where('course_id', $course->id)
+                    ->where('cycle_id', $cycle->id)
+                    ->where('status', 'graded')
+                    ->whereNotNull('score')
+                    ->where('score', '>=', 60)
+                    ->exists();
+                if (! $attemptPassed && ! $submissionPassed) {
                     return false;
                 }
             }
@@ -469,7 +482,8 @@ class EnrollmentService
     public function refreshCompletion(User $user, Course $course): ?Enrollment
     {
         $newlyCompleted = false;
-        $enrollment = DB::transaction(function () use ($user, $course, &$newlyCompleted) {
+        $meetsCompletion = false;
+        $enrollment = DB::transaction(function () use ($user, $course, &$newlyCompleted, &$meetsCompletion) {
             // Global lock order: user -> course -> enrollment -> cycle.
             User::query()->whereKey($user->id)->lockForUpdate()->first();
             Course::query()->whereKey($course->id)->lockForUpdate()->first();
@@ -486,21 +500,35 @@ class EnrollmentService
             if (! $cycle) {
                 return $enrollment;
             }
-            if ($enrollment->completed_at && $cycle->completed_at) {
+            $meets = $this->meetsCompletionRules($user, $course);
+            $meetsCompletion = $meets;
+            if (! $meets) {
+                // A regrade can turn a passing manual submission into a failing one.
+                if ($enrollment->completed_at || $cycle->completed_at) {
+                    $enrollment->update(['completed_at' => null]);
+                    $cycle->update(['completed_at' => null, 'status' => 'active']);
+                    Certificate::query()
+                        ->where('user_id', $user->id)
+                        ->where('course_id', $course->id)
+                        ->where('cycle_id', $cycle->id)
+                        ->whereNull('revoked_at')
+                        ->update(['revoked_at' => now(), 'revocation_reason' => 'Completion requirements no longer met']);
+                    AuditService::log('enrollment.completion_revoked', $enrollment, ['cycle_id' => $cycle->id, 'reason' => 'requirements_no_longer_met']);
+                }
+
                 return $enrollment;
             }
-            if (! $this->meetsCompletionRules($user, $course)) {
-                return $enrollment;
+            if (! $enrollment->completed_at || ! $cycle->completed_at) {
+                $now = now();
+                $cycle->update(['completed_at' => $cycle->completed_at ?? $now, 'status' => 'completed']);
+                $enrollment->update(['completed_at' => $enrollment->completed_at ?? $now]);
+                $newlyCompleted = true;
             }
-            $now = now();
-            $cycle->update(['completed_at' => $cycle->completed_at ?? $now, 'status' => 'completed']);
-            $enrollment->update(['completed_at' => $now]);
-            $newlyCompleted = true;
 
             return $enrollment;
         });
 
-        if ($newlyCompleted && $enrollment) {
+        if ($meetsCompletion && $enrollment) {
             $this->certificates->issueIfEligible($user, $course);
         }
 

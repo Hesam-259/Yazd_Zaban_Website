@@ -126,19 +126,36 @@ class ExerciseService
             return ['external' => null, 'path' => null, 'original' => $raw];
         }
         try {
-            $hash = hash_file('sha256', Storage::disk($disk)->path($path)) ?: sha1($path);
-            $extension = pathinfo($path, PATHINFO_EXTENSION);
-            $snapshotPath = 'attempt-media/'.$hash.($extension ? '.'.$extension : '');
-            if (! Storage::disk('local')->exists($snapshotPath)) {
+            $sourceHash = hash_file('sha256', Storage::disk($disk)->path($path));
+            if ($sourceHash === false) {
+                return ['external' => null, 'path' => null, 'original' => $raw];
+            }
+            $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+            $snapshotPath = 'attempt-media/'.$sourceHash.($extension ? '.'.$extension : '');
+            $validExisting = Storage::disk('local')->exists($snapshotPath)
+                && hash_file('sha256', Storage::disk('local')->path($snapshotPath)) === $sourceHash;
+            if (! $validExisting) {
+                // Replace a missing or corrupted snapshot through a verified temporary copy.
+                if (Storage::disk('local')->exists($snapshotPath)) {
+                    Storage::disk('local')->delete($snapshotPath);
+                }
+                $temp = $snapshotPath.'.tmp-'.bin2hex(random_bytes(4));
                 $stream = Storage::disk($disk)->readStream($path);
                 if (is_resource($stream)) {
-                    Storage::disk('local')->writeStream($snapshotPath, $stream);
+                    Storage::disk('local')->writeStream($temp, $stream);
                     if (is_resource($stream)) {
                         fclose($stream);
                     }
                 }
+                if (Storage::disk('local')->exists($temp)
+                    && hash_file('sha256', Storage::disk('local')->path($temp)) === $sourceHash) {
+                    Storage::disk('local')->move($temp, $snapshotPath);
+                } elseif (Storage::disk('local')->exists($temp)) {
+                    Storage::disk('local')->delete($temp);
+                }
             }
-            if (Storage::disk('local')->exists($snapshotPath)) {
+            if (Storage::disk('local')->exists($snapshotPath)
+                && hash_file('sha256', Storage::disk('local')->path($snapshotPath)) === $sourceHash) {
                 return ['external' => null, 'path' => $snapshotPath, 'original' => $raw];
             }
         } catch (\Throwable) {

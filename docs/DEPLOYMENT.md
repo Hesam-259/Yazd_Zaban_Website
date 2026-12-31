@@ -28,7 +28,7 @@ php artisan key:generate
 
 ```bash
 php artisan migrate --force
-php artisan db:seed --force   # production only writes default settings; no demo users
+php artisan db:seed --force   # inserts only missing default settings; preserves admin settings; no demo users
 php artisan admin:create 09xxxxxxxxx --name="Administrator"   # first admin, OTP login
 php artisan storage:link
 php artisan config:cache
@@ -77,7 +77,7 @@ Add one cron entry to run the scheduler every minute:
 * * * * * cd /home/USER/yazd-zaban && php artisan schedule:run >> /dev/null 2>&1
 ```
 
-The scheduler runs `orders:expire` every minute (expires unpaid orders and promotes waitlists), `payments:recover` every minute (retries stale verification leases with bounded attempts, moves exhausted attempts to `reconciliation_required` and notifies admins), `otp:deliver` every minute (retries pending/failed OTP SMS deliveries with bounded backoff), and `otp:prune` daily. Notifications are sent synchronously (`NotificationService` logs delivery failures), so a queue worker is not required. If you enable queued mail later, add a worker every minute:
+The scheduler runs `orders:expire` every minute (expires unpaid orders and promotes waitlists), `payments:recover` every minute (retries stale verification leases with bounded attempts, moves exhausted attempts to `reconciliation_required` and notifies admins), `otp:deliver` every minute (retries pending/failed OTP SMS deliveries with bounded backoff), `certificates:reconcile` hourly (issues missing certificates for completed cycles using the frozen cycle policy) and `otp:prune` daily. Notifications are sent synchronously (`NotificationService` logs delivery failures), so a queue worker is not required. If you enable queued mail later, add a worker every minute:
 
 ```
 * * * * * cd /home/USER/yazd-zaban && php artisan queue:work --stop-when-empty --max-time=50 >> /dev/null 2>&1
@@ -96,13 +96,13 @@ All database amounts are in Toman. `ZarinpalGateway` converts to Rial (x10) for 
 - A late successful callback for an expired or cancelled order is stored as `reconciliation_required`. The item is not activated. Administrators get a notification and must check the payment in the gateway panel and return the money manually. Review these payments on the admin order page.
 - While a payment is `verifying`, expiry and booking cancellation leave that attempt open. If the provider succeeds but the order changed at the same time, the payment is stored as `reconciliation_required` with its reference and the order stays cancelled. The customer order page shows the review state and does not offer a new pay button.
 - `reconciliation_required` blocks all new payment attempts for that order, including direct POST requests. A non-OK browser callback is untrusted: the service checks the provider API and does not fail a paid attempt. Verification leases use a fencing token. On the admin order page, an administrator resolves each unresolved payment with a reason: `verify` asks the provider API; `release` is allowed only when the provider has not verified the payment. Both decisions are written to the audit log.
-- Refund money is returned manually in the gateway panel. Update the refund status in the admin panel through the allowed states: `requested -> approved -> processing -> processed` (reject at `requested`/`approved`, fail at `processing`). Processed refunds cannot move backwards. Partial refunds keep access; full processed refunds revoke enrollment and certificates.
+- Refund money is returned manually in the gateway panel. Update the refund status in the admin panel through the allowed states: `requested -> approved -> processing -> processed` (reject at `requested`/`approved`, fail at `processing`). A gateway refund reference is required to mark a refund `processed`. Processed refunds cannot move backwards. Partial refunds keep access; full processed refunds revoke enrollment and certificates.
 - Cancelling an unpaid booking cancels its order and open payment attempts and releases the seat, coupon reservation and waitlist hold. Paid booking cancellation creates a refund request.
 - Course completion requires all lessons and, if enabled, a fully graded exercise attempt with at least 60%. Pending manual attempts do not count.
 
 ## 4.3 Private files and OTP/registration policy
 
-- Paid resource files, protected lesson/exercise/question media and lesson attachments live on the private `local` disk. Lesson, exercise and question media are served only through `/media/protected/{type}/{id}/{field}`, which checks entitlement per request and supports HTTP Range/206 with `private, no-store` headers. Migrations `2026_01_01_001200_privatize_protected_files` and `2026_01_01_001400_remove_legacy_public_protected_files` copy legacy public files to `storage/app/private/...`, compare SHA-256 hashes and delete each public original only after a verified match. The pass is repeatable. Conflicts, missing files, skipped paths and failures are logged and block the migration. Before deploying legacy media, run `php artisan media:privatize --dry-run`, resolve every issue it lists, then run `php artisan migrate --force`. Check that the web server serves nothing directly from `storage/app`.
+- Paid resource files, protected lesson/exercise/question media and lesson attachments live on the private `local` disk. Lesson, exercise and question media are served only through `/media/protected/{type}/{id}/{field}`, which checks entitlement per request and supports HTTP Range/206 with `private, no-store` headers. Migrations `2026_01_01_001200_privatize_protected_files` and `2026_01_01_001400_remove_legacy_public_protected_files` copy legacy public files to `storage/app/private/...`, compare SHA-256 hashes and delete each public original only after a verified match. When a free resource or course becomes paid, the admin update moves its local public media to private storage, verifies SHA-256, keeps shared public files, and aborts the update if protection fails. The pass is repeatable. Conflicts, missing files, skipped paths and failures are logged and block the migration. Before deploying legacy media, run `php artisan media:privatize --dry-run`, resolve every issue it lists, then run `php artisan migrate --force`. Check that the web server serves nothing directly from `storage/app`.
 - Paid resource detail pages show only teaser text to unauthorized visitors. Admin resource forms now include a course selector; paid resources without a course are admin-only. Paid lessons, resources, exercises and question media reject public external URLs in admin validation; student views hide any legacy external URL on paid content. Free previews and free resources can still use public external media.
 - The media library stores images on the public disk by default, and audio/video/documents on the private disk. Choose visibility explicitly on upload.
 - OTP codes are hashed with an encrypted delivery payload saved before the SMS call. Delivery failures are retried by `otp:deliver` with bounded backoff; codes are never logged. OTP codes are consumed atomically and never returned in production. `OTP_DEV_CODE` is ignored in production. The hourly send quota is not reset by a successful login. `registration_open=0` blocks new accounts after OTP proof but allows existing users to log in; the OTP is not consumed when registration is closed or the account is disabled.
@@ -152,7 +152,7 @@ Scheduler and cache requirements: add the cron entry in section 4. Use a shared 
 ## 7. Security checklist
 
 - `APP_DEBUG=false` and `APP_ENV=production`.
-- Take a database backup, run `php artisan media:privatize --dry-run` for legacy media, resolve any listed issue, then run `php artisan migrate --force` before the first request after upload. Migrations `001100`, `001300`, `001500` and `001600` add or enforce integrity/schema changes; `001200` and `001400` fail loudly on unresolved protected media. Check `storage/logs/laravel.log` for `media.privatize_*` entries.
+- Take a database backup, run `php artisan media:privatize --dry-run` for legacy media, resolve any listed issue, then run `php artisan migrate --force` before the first request after upload. Migrations `001100`, `001300`, `001500`, `001600` and `001800` add or enforce integrity/schema changes; `001200` and `001400` fail loudly on unresolved protected media. Check `storage/logs/laravel.log` for `media.privatize_*` entries.
 - Ensure `storage/app/private` (the private local disk) is writable by PHP and is not inside the public document root.
 - Keep `X-Public-Cache`, `X-Private-Response` and security headers enabled; check them on the live site.
 - No `OTP_DEV_CODE`, `SMS_DRIVER=array` or `PAYMENT_GATEWAY=test` in `.env`.
@@ -170,3 +170,11 @@ Scheduler and cache requirements: add the cron entry in section 4. Use a shared 
 - No real SMS, payment or email flow was tested against live provider accounts. Zarinpal sandbox, Kavenegar and SMTP were not run here. Those flows need real credentials and a sandbox or small live check after setup.
 - MySQL 8 and MariaDB 10.11 are tested in GitHub Actions with fresh migrations, seed and the full PHP test suite. This build environment has no local MySQL/MariaDB server. Before launch, run `php artisan migrate --force` on a staging copy of the production database and check the schema audit with `php artisan tinker --execute="dump(\\App\\Support\\ProductionSchema::audit());"`. Multi-connection concurrency races are protected by database transactions, row locks and unique constraints but are not exercised by a multi-process test. The integrity migrations fail loudly when orphan rows or foreign-key failures exist; resolve the listed rows, then migrate again. Do not delete real data without a backup.
 - The scheduler and queue need cron. Without cron, scheduled tasks do not run.
+
+
+## Deep remediation notes
+
+- `php artisan certificates:reconcile` safely checks completed enrollments and issues missing certificates according to the cycle's frozen `certificate_enabled` policy. It is idempotent and scheduled hourly; a revoked certificate is never reissued in the same cycle.
+- Writing, speaking and pronunciation submissions store `cycle_id`, `prompt_media_url` and `exercise_version`. Completion requires a graded submission scoring at least 60 for productive exercises in the current cycle. Regrading recalculates completion and revokes a certificate if requirements are no longer met.
+- Required exercises in active cycles cannot be unpublished, deleted, moved or type-changed. Active attempts also remain gradeable from immutable question snapshots.
+- Payment verification attempts are bounded for both OK and non-OK browser callbacks; exhausted attempts move to `reconciliation_required` and notify administrators. Admin `verify` always asks the provider API.

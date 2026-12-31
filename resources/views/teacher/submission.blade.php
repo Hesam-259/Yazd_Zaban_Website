@@ -6,7 +6,13 @@
     <div class="row-between" style="margin-top:.8rem"><h1 style="margin:0">{{ __('Submission') }}</h1><span class="badge {{ $submission->status === 'graded' ? 'badge-ok' : 'badge-warn' }}">{{ $submission->status === 'graded' ? __('Graded') : __('Pending review') }}</span></div>
     <div class="card stack" style="margin-top:1rem">
         <div class="small muted">{{ __('Student') }}: {{ $submission->user->name }} · {{ $submission->type === 'writing' ? __('Writing practice') : __('Speaking practice') }} @if($submission->course) · {{ $submission->course->title }}@endif · {{ locale_date($submission->created_at) }}</div>
-        @if($submission->prompt)<div><strong>{{ __('Prompt') }}:</strong> {{ $submission->prompt }}</div>@endif
+        @if($submission->prompt)<div><strong>{{ __('Prompt') }}:</strong> <div class="prose" style="white-space:pre-line">{{ $submission->prompt }}</div></div>@endif
+        @if($submission->prompt_media_url)
+            @php($pmExternal = preg_match('#^(https?:)?//#i', trim((string) $submission->prompt_media_url)))
+            @if(! $pmExternal)
+                <div><audio controls preload="none" style="width:100%" src="{{ protected_media_url('exercise', $submission->exercise_id, 'media_url', $submission->prompt_media_url) }}"></audio></div>
+            @endif
+        @endif
         @if($submission->text_content)<div class="prose" dir="ltr" style="white-space:pre-line">{{ $submission->text_content }}</div>@endif
         @if($submission->audio_path)<audio controls preload="none" style="width:100%" src="{{ route('submissions.audio', $submission) }}"></audio>@endif
     </div>

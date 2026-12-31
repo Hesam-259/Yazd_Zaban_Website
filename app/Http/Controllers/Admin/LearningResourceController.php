@@ -5,9 +5,11 @@ namespace App\Http\Controllers\Admin;
 use App\Models\Category;
 use App\Models\Course;
 use App\Models\LearningResource;
+use App\Services\ProtectedFilePrivatizer;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class LearningResourceController extends CrudController
 {
@@ -97,6 +99,19 @@ class LearningResourceController extends CrudController
         }
         if (empty($data['course_id'])) {
             $data['course_id'] = null;
+        }
+        if (empty($data['is_free'])) {
+            $privatizer = app(ProtectedFilePrivatizer::class);
+            $excluding = ['table' => 'resources', 'id' => (int) ($record?->id ?? 0)];
+            foreach (['file_path', 'media_url'] as $field) {
+                if (! empty($data[$field])) {
+                    $result = $privatizer->privatizeReference((string) $data[$field], $excluding);
+                    if (! $result['ok']) {
+                        throw ValidationException::withMessages([$field => $result['message']]);
+                    }
+                    $data[$field] = $result['path'];
+                }
+            }
         }
 
         return $data;

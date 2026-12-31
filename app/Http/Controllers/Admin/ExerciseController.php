@@ -3,9 +3,11 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Models\Course;
+use App\Models\EnrollmentCycle;
 use App\Models\Exercise;
 use App\Models\Lesson;
 use App\Models\Submission;
+use App\Services\ProtectedFilePrivatizer;
 use App\Support\QuestionValidator;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
@@ -114,11 +116,18 @@ class ExerciseController extends CrudController
         }
 
         $data['slug'] = Exercise::uniqueSlug($data['title'], $record?->id);
-        $data['created_by'] = $data['created_by'] ?? auth()->id();
-        if (! empty($data['media_url']) && preg_match('#^(https?:)?//#i', trim((string) $data['media_url']))) {
+        if (! $record) {
+            $data['created_by'] = auth()->id();
+        }
+        if (! empty($data['media_url'])) {
             $course = $courseId ? Course::query()->find($courseId) : null;
             if ($course && (int) $course->finalPrice() > 0) {
-                throw ValidationException::withMessages(['media_url' => __('External URLs are public and cannot protect paid exercise media. Upload it to private storage.')]);
+                $result = app(ProtectedFilePrivatizer::class)
+                    ->privatizeReference((string) $data['media_url'], ['table' => 'exercises', 'id' => (int) ($record?->id ?? 0)]);
+                if (! $result['ok']) {
+                    throw ValidationException::withMessages(['media_url' => $result['message']]);
+                }
+                $data['media_url'] = $result['path'];
             }
         }
 
@@ -159,7 +168,7 @@ class ExerciseController extends CrudController
         return $data;
     }
 
-    protected function beforeUpdate(Model $record, array $data): void
+    protected function beforeUpdate(Model $record, array $data): array
     {
         $hasHistory = $record->attempts()->exists() || Submission::query()->where('exercise_id', $record->id)->exists();
         if ($hasHistory) {
@@ -168,12 +177,45 @@ class ExerciseController extends CrudController
             if ($newCourse !== (int) $record->course_id || $newLesson !== (int) $record->lesson_id) {
                 throw new \RuntimeException(__('An exercise with learner attempts cannot be moved to another course or lesson.'));
             }
+            if (array_key_exists('type', $data) && $data['type'] !== $record->type) {
+                throw new \RuntimeException(__('The type of an exercise with learner history cannot be changed.'));
+            }
+        }
+
+        // Active enrollment cycles require this exercise. Hide or move operations would make
+        // the requirement impossible to complete for those learners.
+        $requiredByActiveCycle = EnrollmentCycle::query()
+            ->where('status', 'active')
+            ->whereJsonContains('required_exercise_ids', (int) $record->id)
+            ->exists();
+        if ($requiredByActiveCycle) {
+            if (array_key_exists('is_published', $data) && ! $data['is_published']) {
+                throw new \RuntimeException(__('This exercise is required by an active enrollment cycle and cannot be unpublished.'));
+            }
+            $newCourse = array_key_exists('course_id', $data) ? (int) ($data['course_id'] ?: 0) : (int) $record->course_id;
+            $newLesson = array_key_exists('lesson_id', $data) ? (int) ($data['lesson_id'] ?: 0) : (int) $record->lesson_id;
+            if ($newCourse !== (int) $record->course_id || $newLesson !== (int) $record->lesson_id) {
+                throw new \RuntimeException(__('This exercise is required by an active enrollment cycle and cannot be moved.'));
+            }
+            if (array_key_exists('type', $data) && $data['type'] !== $record->type) {
+                throw new \RuntimeException(__('This exercise is required by an active enrollment cycle and its type cannot be changed.'));
+            }
         }
         $data['content_version'] = ((int) ($record->content_version ?: 1)) + 1;
+        unset($data['created_by']);
+
+        return $data;
     }
 
     protected function beforeDelete(Model $record): void
     {
+        $requiredByActiveCycle = EnrollmentCycle::query()
+            ->where('status', 'active')
+            ->whereJsonContains('required_exercise_ids', (int) $record->id)
+            ->exists();
+        if ($requiredByActiveCycle) {
+            throw new \RuntimeException(__('This exercise is required by an active enrollment cycle and cannot be deleted.'));
+        }
         if ($record->attempts()->exists() || Submission::query()->where('exercise_id', $record->id)->exists()) {
             throw new \RuntimeException(__('This exercise has learner attempts or submissions and cannot be deleted.'));
         }

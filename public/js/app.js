@@ -68,83 +68,155 @@
   });
 
   /* Lesson media progress: report only time actually observed in playback.
-     Seeking adds nothing. The server caps any increase to elapsed wall-clock time. */
+     Seeking, buffering and hidden tabs add nothing. The server remains authoritative. */
   document.querySelectorAll('[data-progress-url]').forEach(function (el) {
     var url = el.getAttribute('data-progress-url');
-    // Server-recorded watched seconds, so refreshes do not reset the local counter.
+    var duration = parseInt(el.getAttribute('data-lesson-seconds') || '0', 10) || 0;
     var watched = parseInt(el.getAttribute('data-watched-seconds') || '0', 10) || 0;
+    var media = (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') ? el : el.querySelector('video, audio');
     var lastTick = 0;
-    var media = el.tagName === 'VIDEO' || el.tagName === 'AUDIO' ? el : null;
+    var seeking = false;
+    var waiting = false;
+    var sending = false;
+    var pendingSend = false;
+    var retryTimer = null;
+    var retryDelay = 3000;
 
-    function tick() {
+    function counting() {
+      return !!media && !media.paused && !media.ended && media.readyState >= 2
+        && !seeking && !waiting && document.visibilityState !== 'hidden';
+    }
+    function sample() {
       var now = Date.now();
-      if (lastTick && media && !media.paused && !media.ended && media.readyState >= 2) {
-        // Count only small observed intervals; a seek or stall never adds time.
+      if (lastTick && counting()) {
         var delta = (now - lastTick) / 1000;
+        // Ignore large gaps after suspension, seeks or stalled network reads.
         if (delta > 0 && delta <= 5) watched += delta;
       }
       lastTick = now;
+      if (duration > 0) watched = Math.min(watched, duration);
     }
     function watchedTotal() {
-      tick();
+      sample();
       var total = Math.round(watched);
-      var duration = parseInt(el.getAttribute('data-lesson-seconds') || '0', 10);
       if (duration > 0) total = Math.min(total, duration);
       return total;
     }
+    function position() {
+      return media ? Math.max(0, Math.floor(media.currentTime || 0)) : 0;
+    }
+    function applyResponse(data) {
+      if (!data) return;
+      if (typeof data.watched_seconds === 'number') {
+        watched = duration > 0 ? Math.min(data.watched_seconds, duration) : data.watched_seconds;
+      }
+      var bar = document.querySelector('[data-course-progress]');
+      if (bar) bar.style.width = data.course_percent + '%';
+      var txt = document.querySelector('[data-course-progress-text]');
+      if (txt) txt.textContent = data.course_percent + '%';
+      if (data.completed) {
+        var badge = document.querySelector('[data-lesson-complete-state]');
+        if (badge) { badge.textContent = '✓'; badge.classList.add('done'); }
+      }
+    }
     function send(extra) {
-      var payload = {
-        watched_seconds: watchedTotal(),
-        last_position: media ? Math.floor(media.currentTime || 0) : 0
-      };
+      if (!media && !extra) return Promise.resolve(null);
+      if (sending) { pendingSend = true; return Promise.resolve(null); }
+      sending = true;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      var payload = { watched_seconds: watchedTotal(), last_position: position() };
       if (extra) payload.complete = extra;
       return fetch(url, {
         method: 'POST',
+        keepalive: true,
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'X-CSRF-TOKEN': csrf },
         body: JSON.stringify(payload),
         credentials: 'same-origin'
-      }).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
-        if (!data) return;
-        // The server is authoritative for stored watched time.
-        if (typeof data.watched_seconds === 'number') watched = data.watched_seconds;
-        var bar = document.querySelector('[data-course-progress]');
-        if (bar) bar.style.width = data.course_percent + '%';
-        var txt = document.querySelector('[data-course-progress-text]');
-        if (txt) txt.textContent = data.course_percent + '%';
-        if (data.completed) {
-          var badge = document.querySelector('[data-lesson-complete-state]');
-          if (badge) { badge.textContent = '✓'; badge.classList.add('done'); }
+      }).then(function (r) {
+        if (!r.ok) throw new Error('progress');
+        return r.json();
+      }).then(function (data) {
+        retryDelay = 3000;
+        applyResponse(data);
+        return data;
+      }).catch(function () {
+        pendingSend = true;
+        retryTimer = setTimeout(function () {
+          retryTimer = null;
+          if (pendingSend && document.visibilityState !== 'hidden') {
+            pendingSend = false;
+            retryDelay = Math.min(retryDelay * 2, 30000);
+            send();
+          }
+        }, retryDelay);
+        return null;
+      }).then(function (data) {
+        sending = false;
+        if (pendingSend && !retryTimer) {
+          pendingSend = false;
+          return send();
         }
-      }).catch(function () {});
+        return data;
+      });
     }
-    if (media) {
-      if (media.getAttribute('data-start-position')) {
-        try { media.currentTime = parseInt(media.getAttribute('data-start-position'), 10) || 0; } catch (e) {}
-      }
-      media.addEventListener('play', function () { lastTick = Date.now(); });
-      media.addEventListener('playing', function () { lastTick = Date.now(); });
-      media.addEventListener('seeking', function () { lastTick = Date.now(); });
-      media.addEventListener('pause', function () { send(); });
-      media.addEventListener('ended', function () { send(); });
-      // Keep ticking while playing even without timeupdate events (background tabs).
-      setInterval(function () { if (media && !media.paused) tick(); }, 1000);
-    }
-    setInterval(function () { if (!media || !media.paused) send(); }, 15000);
-    window.addEventListener('beforeunload', function () {
-      if (navigator.sendBeacon) {
-        var fd = new FormData();
-        fd.append('watched_seconds', watchedTotal());
-        fd.append('last_position', media ? Math.floor(media.currentTime || 0) : 0);
-        fd.append('_token', csrf);
-        navigator.sendBeacon(url, fd);
-      }
-    });
+
     var explicit = document.querySelector('[data-complete-lesson]');
     if (explicit) {
       explicit.addEventListener('click', function () {
         send(true).then(function () { window.location.reload(); });
       });
     }
+
+    if (!media) return;
+
+    var start = parseInt(media.getAttribute('data-start-position') || '0', 10) || 0;
+    if (start > 0) {
+      try {
+        if (!duration || start < duration) media.currentTime = start;
+      } catch (e) {}
+    }
+    media.addEventListener('play', function () { lastTick = Date.now(); });
+    media.addEventListener('playing', function () { waiting = false; lastTick = Date.now(); });
+    media.addEventListener('waiting', function () { sample(); waiting = true; lastTick = 0; });
+    media.addEventListener('stalled', function () { sample(); waiting = true; lastTick = 0; });
+    media.addEventListener('canplay', function () { waiting = false; lastTick = Date.now(); });
+    media.addEventListener('timeupdate', function () { sample(); });
+    media.addEventListener('seeking', function () { sample(); seeking = true; lastTick = 0; });
+    media.addEventListener('seeked', function () { seeking = false; lastTick = Date.now(); });
+    media.addEventListener('pause', function () { sample(); waiting = false; send(); });
+    media.addEventListener('ended', function () { sample(); send(); });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden') {
+        sample();
+        if (!media.paused) send();
+        lastTick = 0;
+      } else {
+        lastTick = Date.now();
+      }
+    });
+    window.addEventListener('beforeunload', function () {
+      if (navigator.sendBeacon) {
+        var fd = new FormData();
+        fd.append('watched_seconds', watchedTotal());
+        fd.append('last_position', position());
+        fd.append('_token', csrf);
+        navigator.sendBeacon(url, fd);
+      } else {
+        send();
+      }
+    });
+    window.addEventListener('pagehide', function () {
+      if (navigator.sendBeacon) {
+        var fd = new FormData();
+        fd.append('watched_seconds', watchedTotal());
+        fd.append('last_position', position());
+        fd.append('_token', csrf);
+        navigator.sendBeacon(url, fd);
+      }
+    });
+    setInterval(function () { if (!media.paused) sample(); }, 1000);
+    setInterval(function () { if (!media.paused && !media.ended) send(); }, 15000);
   });
 
   /* Audio recorder for speaking submissions */

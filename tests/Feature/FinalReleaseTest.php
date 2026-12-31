@@ -127,7 +127,9 @@ class FinalReleaseTest extends TestCase
         } catch (PaymentException) {
         }
 
-        $service->updateRefund($first, 'processed', $this->admin);
+        $service->updateRefund($first, 'approved', $this->admin);
+        $service->updateRefund($first->fresh(), 'processing', $this->admin);
+        $service->updateRefund($first->fresh(), 'processed', $this->admin, 'GW-REF-1');
         $this->assertSame('partially_refunded', $order->fresh()->status);
 
         try {

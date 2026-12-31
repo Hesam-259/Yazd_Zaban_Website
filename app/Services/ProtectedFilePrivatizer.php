@@ -205,6 +205,109 @@ class ProtectedFilePrivatizer
         return $report;
     }
 
+    /**
+     * Move one local reference to private storage before content becomes paid.
+     * Verifies SHA-256, keeps shared public files, and updates media library metadata.
+     *
+     * @return array{ok:bool,path:?string,message:?string}
+     */
+    public function privatizeReference(?string $raw, array $excluding = []): array
+    {
+        $raw = trim((string) $raw);
+        if ($raw === '') {
+            return ['ok' => true, 'path' => null, 'message' => null];
+        }
+        if (preg_match('#^(https?:)?//#i', $raw) || str_starts_with($raw, 'data:')) {
+            return ['ok' => false, 'path' => null, 'message' => __('External URLs are public and cannot protect paid media. Upload the file to private storage.')];
+        }
+        $path = ltrim($raw, '/');
+        if (str_starts_with($path, 'storage/')) {
+            $path = substr($path, 8);
+        }
+        if ($path === '' || str_contains($path, '..') || str_contains($path, "\0")
+            || ! preg_match('#^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$#', $path)) {
+            return ['ok' => false, 'path' => null, 'message' => __('Invalid media path.')];
+        }
+
+        $public = Storage::disk('public');
+        $local = Storage::disk('local');
+        try {
+            $publicExists = $public->exists($path);
+            $localExists = $local->exists($path);
+            if (! $publicExists && ! $localExists) {
+                return ['ok' => false, 'path' => null, 'message' => __('The media file does not exist on private or public storage.')];
+            }
+            if ($publicExists && $localExists) {
+                if (! $this->sameHash($public, $local, $path)) {
+                    return ['ok' => false, 'path' => null, 'message' => __('Public and private copies differ. Resolve the hash conflict before making this content paid.')];
+                }
+            } elseif ($publicExists) {
+                $dirname = dirname($path);
+                if ($dirname !== '.' && ! $local->exists($dirname)) {
+                    $local->makeDirectory($dirname);
+                }
+                $stream = $public->readStream($path);
+                if ($stream === null) {
+                    return ['ok' => false, 'path' => null, 'message' => __('Could not read the public media file.')];
+                }
+                $local->writeStream($path, $stream);
+                if (is_resource($stream)) {
+                    fclose($stream);
+                }
+                if (! $local->exists($path) || ! $this->sameHash($public, $local, $path)) {
+                    $local->delete($path);
+
+                    return ['ok' => false, 'path' => null, 'message' => __('Could not verify the private media copy.')];
+                }
+            }
+
+            $this->updateMediaAsset($path);
+            if ($public->exists($path) && ! $this->hasLegitimatePublicReference($path, $excluding)) {
+                if (! $public->delete($path)) {
+                    return ['ok' => false, 'path' => null, 'message' => __('Could not remove the old public media copy.')];
+                }
+            }
+
+            return ['ok' => true, 'path' => $path, 'message' => null];
+        } catch (Throwable $e) {
+            Log::error('media.privatize_reference_failed', ['path' => $path, 'error' => get_class($e)]);
+
+            return ['ok' => false, 'path' => null, 'message' => __('Could not move the media file to private storage.')];
+        }
+    }
+
+    /** True when a free/public content item still legitimately references this physical file. */
+    private function hasLegitimatePublicReference(string $path, array $excluding = []): bool
+    {
+        $needles = ['%'.$path.'%', '%'.basename($path).'%'];
+        $skip = fn (string $table, int $id) => ($excluding['table'] ?? null) === $table && (int) ($excluding['id'] ?? 0) === $id;
+
+        foreach ($needles as $needle) {
+            foreach (['lessons' => ['media_url', 'attachment_path'], 'resources' => ['file_path', 'media_url']] as $table => $columns) {
+                foreach ($columns as $column) {
+                    $query = DB::table($table)->where($column, 'like', $needle);
+                    if ($table === 'lessons') {
+                        $query->where('is_free_preview', true);
+                    } else {
+                        $query->where('is_free', true);
+                    }
+                    foreach ($query->pluck('id') as $id) {
+                        if (! $skip($table, (int) $id)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            foreach ([['users', 'avatar_path'], ['courses', 'thumbnail'], ['articles', 'cover_image'], ['homepage_sections', 'image'], ['vocabulary_words', 'audio_url']] as [$table, $column]) {
+                if (DB::table($table)->where($column, 'like', $needle)->exists()) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private function updatePath(array $target, string $path): void
     {
         $allowed = ['resources', 'lessons', 'exercises', 'questions', 'submissions'];
