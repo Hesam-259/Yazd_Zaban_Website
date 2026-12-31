@@ -16,6 +16,12 @@ use App\Services\ExerciseService;
 use App\Services\PaymentService;
 use Illuminate\Contracts\Console\Kernel;
 
+foreach (['APP_ENV' => 'testing', 'PAYMENT_GATEWAY' => 'test'] as $key => $value) {
+    putenv($key.'='.$value);
+    $_ENV[$key] = $value;
+    $_SERVER[$key] = $value;
+}
+
 $root = dirname(__DIR__, 2);
 require $root.'/vendor/autoload.php';
 $app = require $root.'/bootstrap/app.php';
