@@ -180,7 +180,8 @@ test.describe('media progress and PWA isolation', () => {
       await route.fulfill({ response, body });
     });
 
-    await page.goto(`${BASE}${href}`);
+    const lessonUrl = new URL(href, BASE);
+    await page.goto(lessonUrl.toString());
     const audio = page.locator('#fixture-audio');
     await expect(audio).toHaveCount(1);
 
@@ -241,7 +242,7 @@ test.describe('media progress and PWA isolation', () => {
 
     // A forged client request cannot complete the 10-minute lesson immediately.
     const csrf = await page.locator('meta[name="csrf-token"]').getAttribute('content');
-    const forged = await context.request.post(`${BASE}${href}/progress`, {
+    const forged = await context.request.post(`${lessonUrl.origin}${lessonUrl.pathname}/progress`, {
       headers: { 'X-CSRF-TOKEN': csrf, Accept: 'application/json' },
       form: { watched_seconds: '9999', last_position: '9999' },
     });

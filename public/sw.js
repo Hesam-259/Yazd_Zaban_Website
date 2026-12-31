@@ -38,10 +38,11 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'CLEAR_CACHES') {
     // Logout purges every potentially user-specific/public page cache, but keeps the
     // static shell so the offline page and public assets continue to work.
+    // Do not refetch shell assets during logout: an unauthenticated fetch can rotate the
+    // session cookie while the user is already opening the login page. Keep the existing
+    // shell cache (installed at registration) and delete every other cache.
     event.waitUntil(
       caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== SHELL_CACHE).map((k) => caches.delete(k))))
-        .then(() => caches.open(SHELL_CACHE))
-        .then((cache) => Promise.allSettled(SHELL.map((url) => cache.add(url))))
     );
   }
 });
