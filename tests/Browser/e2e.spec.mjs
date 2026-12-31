@@ -176,7 +176,8 @@ test.describe('media progress and PWA isolation', () => {
       if (route.request().resourceType() !== 'document') return route.continue();
       const response = await route.fetch();
       let body = await response.text();
-      body = body.replace(/(<div data-progress-url="[^"]*"[^>]*>)/, (m) => m + `<audio id="fixture-audio" controls preload="auto" src="${wav}"></audio>`);
+      const lastPosition = (body.match(/data-last-position="(\d+)"/) || [])[1] || '0';
+      body = body.replace(/(<div data-progress-url="[^"]*"[^>]*>)/, (m) => m + `<audio id="fixture-audio" controls preload="auto" data-start-position="${lastPosition}" src="${wav}"></audio>`);
       await route.fulfill({ response, body });
     });
 
@@ -206,11 +207,13 @@ test.describe('media progress and PWA isolation', () => {
     expect(savedWatched).toBeGreaterThanOrEqual(1);
     const startPosition = Number(await page.locator('#fixture-audio').getAttribute('data-start-position'));
     expect(startPosition).toBeGreaterThanOrEqual(1);
+    await expect.poll(async () => Number(await page.evaluate(() => document.querySelector('#fixture-audio').currentTime))).toBeGreaterThanOrEqual(1);
 
     // Seeking forward must not add the seeked distance to watched time.
     const seekRequest = page.waitForRequest((r) => r.method() === 'POST' && r.url().includes('/progress'));
     await page.evaluate(async () => {
       const a = document.querySelector('#fixture-audio');
+      a.currentTime = 0;
       a.muted = true;
       await a.play();
     });

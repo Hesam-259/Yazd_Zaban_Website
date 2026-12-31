@@ -434,6 +434,17 @@ class DeepRemediationTest extends TestCase
         $this->assertSame('partially_refunded', $order->fresh()->status);
     }
 
+    public function test_numeric_throttle_buckets_are_independent_per_route(): void
+    {
+        // Exhaust the contact form bucket. It must not block OTP login for the same IP.
+        for ($i = 0; $i < 10; $i++) {
+            $this->post(route('contact.store'), ['name' => 'A', 'phone' => '09120000000', 'message' => 'Hello'])->assertRedirect();
+        }
+        $this->post(route('contact.store'), ['name' => 'A', 'phone' => '09120000000', 'message' => 'Hello'])->assertStatus(429);
+
+        $this->post(route('auth.send'), ['phone' => '09120000002'])->assertRedirect(route('auth.verify'));
+    }
+
     public function test_service_worker_separates_shell_and_page_caches_on_logout(): void
     {
         $sw = file_get_contents(public_path('sw.js'));
