@@ -140,14 +140,42 @@ class ExerciseController extends CrudController
         if (! $record) {
             $data['created_by'] = auth()->id();
         }
-        if (! empty($data['media_url'])) {
-            $course = $courseId ? Course::query()->find($courseId) : null;
-            if ($course && (int) $course->finalPrice() > 0) {
-                $result = app(ProtectedFilePrivatizer::class)->stageReference((string) $data['media_url']);
+        $course = $courseId ? Course::query()->find($courseId) : null;
+        if ($course && (int) $course->finalPrice() > 0) {
+            $privatizer = app(ProtectedFilePrivatizer::class);
+            if (! empty($data['media_url'])) {
+                $result = $privatizer->stageReference((string) $data['media_url']);
                 if (! $result['ok']) {
                     throw ValidationException::withMessages(['media_url' => $result['message']]);
                 }
                 $data['media_url'] = $result['path'];
+            }
+
+            // Moving an exercise into a paid course also protects all existing question media.
+            if ($record) {
+                $questions = $record->questions()->orderBy('id')->lockForUpdate()->get();
+                foreach ($questions as $question) {
+                    foreach (['image_path', 'audio_url'] as $field) {
+                        if (empty($question->{$field})) {
+                            continue;
+                        }
+                        $result = $privatizer->stageReference((string) $question->{$field});
+                        if (! $result['ok']) {
+                            throw ValidationException::withMessages([$field => $result['message']]);
+                        }
+                        if ($result['path'] !== null) {
+                            DB::table('questions')->where('id', $question->id)->update([$field => $result['path']]);
+                            $path = $result['path'];
+                            DB::afterCommit(function () use ($privatizer, $path, $question, $field) {
+                                $privatizer->removePublicIfUnreferenced((string) $path, [
+                                    'table' => 'questions',
+                                    'id' => (int) $question->id,
+                                    'field' => $field,
+                                ]);
+                            });
+                        }
+                    }
+                }
             }
         }
 
