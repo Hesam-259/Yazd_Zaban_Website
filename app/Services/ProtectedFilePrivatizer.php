@@ -335,8 +335,12 @@ class ProtectedFilePrivatizer
         if ($this->hasLegitimatePublicReference($normalized, $excluding)) {
             return true;
         }
+        if (! $public->delete($normalized)) {
+            return false;
+        }
+        $this->updateMediaAsset($normalized);
 
-        return $public->delete($normalized);
+        return true;
     }
 
     /** Restore a public copy from the verified private copy after a rolled-back conversion. */
