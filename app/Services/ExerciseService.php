@@ -120,16 +120,21 @@ class ExerciseService
         if ($path === '' || str_contains($path, '..') || str_contains($path, "\0") || ! preg_match('#^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$#', $path)) {
             throw ValidationException::withMessages(['media' => __('Exercise media has an invalid path. Ask an administrator to fix it before starting.')]);
         }
-        $disk = null;
-        foreach (['local', 'public'] as $candidate) {
-            if (Storage::disk($candidate)->exists($path)) {
-                $disk = $candidate;
-                break;
-            }
-        }
-        if (! $disk) {
+        $local = Storage::disk('local');
+        $public = Storage::disk('public');
+        $localExists = $local->exists($path);
+        $publicExists = $public->exists($path);
+        if (! $localExists && ! $publicExists) {
             throw ValidationException::withMessages(['media' => __('Exercise media is missing. Ask an administrator to upload it again before starting.')]);
         }
+        if ($localExists && $publicExists) {
+            $localHash = hash_file('sha256', $local->path($path));
+            $publicHash = hash_file('sha256', $public->path($path));
+            if ($localHash === false || $publicHash === false || ! hash_equals($localHash, $publicHash)) {
+                throw ValidationException::withMessages(['media' => __('Public and private exercise media copies differ. Ask an administrator to resolve the conflict before starting.')]);
+            }
+        }
+        $disk = $localExists ? 'local' : 'public';
         $temp = null;
         try {
             $sourceHash = hash_file('sha256', Storage::disk($disk)->path($path));
