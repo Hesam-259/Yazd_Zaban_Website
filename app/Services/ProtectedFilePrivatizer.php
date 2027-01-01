@@ -336,6 +336,8 @@ class ProtectedFilePrivatizer
             return true;
         }
         if (! $public->delete($normalized)) {
+            Log::error('media.public_copy_removal_failed', ['path' => $normalized, 'excluding' => $excluding]);
+
             return false;
         }
         $this->updateMediaAsset($normalized);
