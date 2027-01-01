@@ -274,6 +274,7 @@ class ProtectedFilePrivatizer
 
         $public = Storage::disk('public');
         $local = Storage::disk('local');
+        $temp = null;
         try {
             $publicExists = $public->exists($path);
             $localExists = $local->exists($path);
@@ -318,10 +319,14 @@ class ProtectedFilePrivatizer
 
                     return ['ok' => false, 'path' => null, 'message' => __('Could not store the private media copy.')];
                 }
+                $temp = null;
             }
 
             return ['ok' => true, 'path' => $path, 'message' => null];
         } catch (Throwable $e) {
+            if ($temp !== null && $local->exists($temp)) {
+                $local->delete($temp);
+            }
             Log::error('media.stage_reference_failed', ['path' => $path, 'error' => get_class($e)]);
 
             return ['ok' => false, 'path' => null, 'message' => __('Could not move the media file to private storage.')];
