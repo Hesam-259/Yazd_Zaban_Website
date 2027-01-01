@@ -158,8 +158,7 @@ class QuestionController extends CrudController
         if ($exercise && $exercise->course && (int) $exercise->course->finalPrice() > 0) {
             foreach (['image_path', 'audio_url'] as $field) {
                 if (! empty($data[$field])) {
-                    $result = app(ProtectedFilePrivatizer::class)
-                        ->privatizeReference((string) $data[$field], ['table' => 'questions', 'id' => (int) ($record?->id ?? 0)]);
+                    $result = app(ProtectedFilePrivatizer::class)->stageReference((string) $data[$field]);
                     if (! $result['ok']) {
                         throw ValidationException::withMessages([$field => $result['message']]);
                     }
@@ -169,6 +168,23 @@ class QuestionController extends CrudController
         }
 
         return $data;
+    }
+
+    protected function afterSave(Model $record, bool $created): void
+    {
+        foreach (['image_path', 'audio_url'] as $field) {
+            $path = $record->{$field};
+            if (! $path) {
+                continue;
+            }
+            DB::afterCommit(function () use ($path, $record, $field) {
+                app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced((string) $path, [
+                    'table' => 'questions',
+                    'id' => (int) $record->id,
+                    'field' => $field,
+                ]);
+            });
+        }
     }
 
     private ?int $moveSourceExerciseId = null;
