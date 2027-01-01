@@ -74,8 +74,10 @@ class CourseController extends Controller
     public function update(Request $request, Course $course)
     {
         $data = $this->validated($request, $course);
-        $becomesPaid = (int) $course->finalPrice() <= 0
-            && ((int) ($data['sale_price'] ?? 0) > 0 || (int) ($data['price'] ?? 0) > 0);
+        $nextFinalPrice = $data['sale_price'] !== null && (int) $data['sale_price'] < (int) $data['price']
+            ? (int) $data['sale_price']
+            : (int) $data['price'];
+        $becomesPaid = (int) $course->finalPrice() <= 0 && $nextFinalPrice > 0;
         if (! $becomesPaid) {
             $course->update($data);
             AuditService::log('admin.courses.update', $course);
@@ -86,10 +88,9 @@ class CourseController extends Controller
         $stagedPaths = [];
         $removedPublicPaths = [];
         try {
-            DB::transaction(function () use ($course, $data, &$stagedPaths, &$removedPublicPaths) {
+            DB::transaction(function () use ($course, $data, $nextFinalPrice, &$stagedPaths, &$removedPublicPaths) {
                 $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
-                $actuallyBecomesPaid = (int) $locked->finalPrice() <= 0
-                    && ((int) ($data['sale_price'] ?? 0) > 0 || (int) ($data['price'] ?? 0) > 0);
+                $actuallyBecomesPaid = (int) $locked->finalPrice() <= 0 && $nextFinalPrice > 0;
                 if (! $actuallyBecomesPaid) {
                     $locked->update($data);
 
