@@ -86,11 +86,14 @@ class ProtectedFilePrivatizer
                         if ($dryRun) {
                             return;
                         }
+                        if ($dbNeedsUpdate) {
+                            $this->updatePath($target, $path);
+                        }
+                        if ($this->hasLegitimatePublicReference($path, $target)) {
+                            return;
+                        }
                         if ($public->delete($path)) {
                             $report['removed_public']++;
-                            if ($dbNeedsUpdate) {
-                                $this->updatePath($target, $path);
-                            }
                             $this->updateMediaAsset($path);
                         } else {
                             $report['failed']++;
@@ -114,6 +117,7 @@ class ProtectedFilePrivatizer
                 if ($dirname !== '.' && ! $local->exists($dirname)) {
                     $local->makeDirectory($dirname);
                 }
+                $tempPath = $path.'.privatizing-'.bin2hex(random_bytes(6));
                 $stream = $public->readStream($path);
                 if ($stream === null) {
                     $report['failed']++;
@@ -121,14 +125,30 @@ class ProtectedFilePrivatizer
 
                     return;
                 }
-                $local->writeStream($path, $stream);
-                if (is_resource($stream)) {
-                    fclose($stream);
+                try {
+                    $written = $local->writeStream($tempPath, $stream);
+                } finally {
+                    if (is_resource($stream)) {
+                        fclose($stream);
+                    }
                 }
 
-                if (! $local->exists($path) || ! $this->sameHash($public, $local, $path)) {
+                if (! $written || ! $local->exists($tempPath)
+                    || hash_file('sha256', $public->path($path)) !== hash_file('sha256', $local->path($tempPath))) {
+                    if ($local->exists($tempPath)) {
+                        $local->delete($tempPath);
+                    }
                     $report['failed']++;
                     $issue($target + ['normalized' => $path], 'verify_failed');
+
+                    return;
+                }
+                if (! $local->move($tempPath, $path)) {
+                    if ($local->exists($tempPath)) {
+                        $local->delete($tempPath);
+                    }
+                    $report['failed']++;
+                    $issue($target + ['normalized' => $path], 'private_promote_failed');
 
                     return;
                 }
@@ -137,12 +157,14 @@ class ProtectedFilePrivatizer
                 if ($dbNeedsUpdate) {
                     $this->updatePath($target, $path);
                 }
-                $this->updateMediaAsset($path);
-                if ($public->delete($path)) {
-                    $report['removed_public']++;
-                } else {
-                    $report['failed']++;
-                    $issue($target + ['normalized' => $path], 'public_delete_failed');
+                if (! $this->hasLegitimatePublicReference($path, $target)) {
+                    if ($public->delete($path)) {
+                        $report['removed_public']++;
+                        $this->updateMediaAsset($path);
+                    } else {
+                        $report['failed']++;
+                        $issue($target + ['normalized' => $path], 'public_delete_failed');
+                    }
                 }
             } catch (Throwable $e) {
                 $report['failed']++;
@@ -381,7 +403,9 @@ class ProtectedFilePrivatizer
         if ($target === null) {
             return false;
         }
-        $skip = fn (string $table, int $id) => ($excluding['table'] ?? null) === $table && (int) ($excluding['id'] ?? 0) === $id;
+        $skip = fn (string $table, int $id, string $field) => ($excluding['table'] ?? null) === $table
+            && (int) ($excluding['id'] ?? 0) === $id
+            && (! isset($excluding['field']) || $excluding['field'] === $field);
 
         $sources = [
             ['lessons', ['media_url', 'attachment_path'], fn ($q) => $q->where('is_free_preview', true)],
@@ -401,10 +425,10 @@ class ProtectedFilePrivatizer
             }
             $query->chunkById(500, function ($rows) use ($columns, $target, $skip, $table, &$found) {
                 foreach ($rows as $row) {
-                    if ($skip($table, (int) $row->id)) {
-                        continue;
-                    }
                     foreach ($columns as $column) {
+                        if ($skip($table, (int) $row->id, $column)) {
+                            continue;
+                        }
                         $value = $row->{$column} ?? null;
                         if ($value !== null && $this->normalizeReference((string) $value) === $target) {
                             $found = true;
