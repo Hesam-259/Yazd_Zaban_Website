@@ -311,15 +311,26 @@ class ProtectedFilePrivatizer
 
                     return ['ok' => false, 'path' => null, 'message' => __('Could not verify the private media copy.')];
                 }
-                $local->delete($path);
-                if (! $local->move($temp, $path)) {
+                // Another request may have staged the same path after the initial existence check.
+                if ($local->exists($path)) {
+                    $existingHash = hash_file('sha256', $local->path($path));
+                    if ($existingHash === false || ! hash_equals($publicHash, $existingHash)) {
+                        $local->delete($temp);
+                        $temp = null;
+
+                        return ['ok' => false, 'path' => null, 'message' => __('A conflicting private media file appeared while staging.')];
+                    }
+                    $local->delete($temp);
+                    $temp = null;
+                } elseif (! $local->move($temp, $path)) {
                     if ($local->exists($temp)) {
                         $local->delete($temp);
                     }
 
                     return ['ok' => false, 'path' => null, 'message' => __('Could not store the private media copy.')];
+                } else {
+                    $temp = null;
                 }
-                $temp = null;
             }
 
             return ['ok' => true, 'path' => $path, 'message' => null];
@@ -373,20 +384,38 @@ class ProtectedFilePrivatizer
         if ($public->exists($normalized) || ! $local->exists($normalized)) {
             return;
         }
+        $temp = $normalized.'.restore-'.bin2hex(random_bytes(6));
         try {
             $dirname = dirname($normalized);
             if ($dirname !== '.' && ! $public->exists($dirname)) {
                 $public->makeDirectory($dirname);
             }
             $stream = $local->readStream($normalized);
-            if ($stream !== null) {
-                $public->writeStream($normalized, $stream);
+            if ($stream === null) {
+                throw new \\RuntimeException('Private source could not be read.');
+            }
+            try {
+                $written = $public->writeStream($temp, $stream);
+            } finally {
                 if (is_resource($stream)) {
                     fclose($stream);
                 }
             }
+            $sourceHash = hash_file('sha256', $local->path($normalized));
+            $restoredHash = $public->exists($temp) ? hash_file('sha256', $public->path($temp)) : false;
+            if (! $written || $sourceHash === false || $restoredHash === false || ! hash_equals($sourceHash, $restoredHash)) {
+                throw new \\RuntimeException('Restored public copy failed SHA-256 verification.');
+            }
+            if (! $public->move($temp, $normalized)) {
+                throw new \\RuntimeException('Verified public copy could not be promoted.');
+            }
+            $temp = null;
         } catch (Throwable $e) {
             Log::error('media.restore_public_failed', ['path' => $normalized, 'error' => get_class($e)]);
+        } finally {
+            if ($temp !== null && $public->exists($temp)) {
+                $public->delete($temp);
+            }
         }
     }
 
