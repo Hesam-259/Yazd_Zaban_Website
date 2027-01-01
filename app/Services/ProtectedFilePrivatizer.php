@@ -419,6 +419,22 @@ class ProtectedFilePrivatizer
             ['articles', ['cover_image'], null],
             ['homepage_sections', ['image'], null],
             ['vocabulary_words', ['audio_url'], null],
+            ['exercises', ['media_url'], fn ($q) => $q->where(function ($free) {
+                $free->whereNull('course_id')->orWhereExists(function ($course) {
+                    $course->select(DB::raw(1))->from('courses')
+                        ->whereColumn('courses.id', 'exercises.course_id')
+                        ->whereRaw('COALESCE(CASE WHEN sale_price IS NOT NULL AND sale_price < price THEN sale_price ELSE price END, 0) = 0');
+                });
+            })],
+            ['questions', ['image_path', 'audio_url'], fn ($q) => $q->whereExists(function ($exercise) {
+                $exercise->select(DB::raw(1))->from('exercises as e')
+                    ->leftJoin('courses as c', 'c.id', '=', 'e.course_id')
+                    ->whereColumn('e.id', 'questions.exercise_id')
+                    ->where(function ($free) {
+                        $free->whereNull('e.course_id')
+                            ->orWhereRaw('COALESCE(CASE WHEN c.sale_price IS NOT NULL AND c.sale_price < c.price THEN c.sale_price ELSE c.price END, 0) = 0');
+                    });
+            })],
         ];
 
         foreach ($sources as [$table, $columns, $scope]) {
