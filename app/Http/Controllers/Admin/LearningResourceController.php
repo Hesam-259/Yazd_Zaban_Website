@@ -139,7 +139,6 @@ class LearningResourceController extends CrudController
         }
         if (empty($data['is_free'])) {
             $privatizer = app(ProtectedFilePrivatizer::class);
-            $excluding = ['table' => 'resources', 'id' => (int) ($record?->id ?? 0)];
             foreach (['file_path', 'media_url'] as $field) {
                 if (! empty($data[$field])) {
                     $result = $privatizer->stageReference((string) $data[$field]);
