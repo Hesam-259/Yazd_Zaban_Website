@@ -183,23 +183,27 @@ class QuestionController extends CrudController
     protected function afterSave(Model $record, bool $created): void
     {
         $exercise = Exercise::query()->with('course')->find($record->exercise_id);
-        if (! $exercise?->course || (int) $exercise->course->finalPrice() <= 0) {
-            return;
+        if ($exercise?->course && (int) $exercise->course->finalPrice() > 0) {
+            foreach (['image_path', 'audio_url'] as $field) {
+                $path = $record->{$field};
+                if (! $path) {
+                    continue;
+                }
+                DB::afterCommit(function () use ($path, $record, $field) {
+                    app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced((string) $path, [
+                        'table' => 'questions',
+                        'id' => (int) $record->id,
+                        'field' => $field,
+                    ]);
+                });
+            }
         }
 
-        foreach (['image_path', 'audio_url'] as $field) {
-            $path = $record->{$field};
-            if (! $path) {
-                continue;
-            }
-            DB::afterCommit(function () use ($path, $record, $field) {
-                app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced((string) $path, [
-                    'table' => 'questions',
-                    'id' => (int) $record->id,
-                    'field' => $field,
-                ]);
-            });
+        Exercise::query()->whereKey($record->exercise_id)->increment('content_version');
+        if (! $created && $this->moveSourceExerciseId && $this->moveSourceExerciseId !== (int) $record->exercise_id) {
+            Exercise::query()->whereKey($this->moveSourceExerciseId)->increment('content_version');
         }
+        $this->moveSourceExerciseId = null;
     }
 
     private ?int $moveSourceExerciseId = null;
@@ -219,14 +223,7 @@ class QuestionController extends CrudController
         return $data;
     }
 
-    protected function afterSave(Model $record, bool $created): void
-    {
-        Exercise::query()->whereKey($record->exercise_id)->increment('content_version');
-        if (! $created && $this->moveSourceExerciseId && $this->moveSourceExerciseId !== (int) $record->exercise_id) {
-            Exercise::query()->whereKey($this->moveSourceExerciseId)->increment('content_version');
-        }
-        $this->moveSourceExerciseId = null;
-    }
+
 
     protected function beforeDelete(Model $record): void
     {
