@@ -392,7 +392,7 @@ class ProtectedFilePrivatizer
             }
             $stream = $local->readStream($normalized);
             if ($stream === null) {
-                throw new \\RuntimeException('Private source could not be read.');
+                throw new \RuntimeException('Private source could not be read.');
             }
             try {
                 $written = $public->writeStream($temp, $stream);
@@ -404,10 +404,10 @@ class ProtectedFilePrivatizer
             $sourceHash = hash_file('sha256', $local->path($normalized));
             $restoredHash = $public->exists($temp) ? hash_file('sha256', $public->path($temp)) : false;
             if (! $written || $sourceHash === false || $restoredHash === false || ! hash_equals($sourceHash, $restoredHash)) {
-                throw new \\RuntimeException('Restored public copy failed SHA-256 verification.');
+                throw new \RuntimeException('Restored public copy failed SHA-256 verification.');
             }
             if (! $public->move($temp, $normalized)) {
-                throw new \\RuntimeException('Verified public copy could not be promoted.');
+                throw new \RuntimeException('Verified public copy could not be promoted.');
             }
             $temp = null;
         } catch (Throwable $e) {
