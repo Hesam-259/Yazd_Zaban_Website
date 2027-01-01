@@ -8,6 +8,7 @@ use App\Models\LearningResource;
 use App\Services\ProtectedFilePrivatizer;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
