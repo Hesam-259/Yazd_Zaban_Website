@@ -37,6 +37,7 @@ class ProtectedFilePrivatizer
         };
 
         $process = function (array $target) use (&$report, $public, $local, $dryRun, $issue) {
+            $tempPath = null;
             $raw = trim((string) $target['path']);
             if ($raw === '') {
                 return;
@@ -133,8 +134,9 @@ class ProtectedFilePrivatizer
                     }
                 }
 
-                if (! $written || ! $local->exists($tempPath)
-                    || hash_file('sha256', $public->path($path)) !== hash_file('sha256', $local->path($tempPath))) {
+                $publicHash = $public->exists($path) ? hash_file('sha256', $public->path($path)) : false;
+                $privateHash = $local->exists($tempPath) ? hash_file('sha256', $local->path($tempPath)) : false;
+                if (! $written || $publicHash === false || $privateHash === false || ! hash_equals($publicHash, $privateHash)) {
                     if ($local->exists($tempPath)) {
                         $local->delete($tempPath);
                     }
@@ -152,6 +154,7 @@ class ProtectedFilePrivatizer
 
                     return;
                 }
+                $tempPath = null;
 
                 $report['copied']++;
                 if ($dbNeedsUpdate) {
@@ -167,6 +170,9 @@ class ProtectedFilePrivatizer
                     }
                 }
             } catch (Throwable $e) {
+                if ($tempPath !== null && $local->exists($tempPath)) {
+                    $local->delete($tempPath);
+                }
                 $report['failed']++;
                 $issue($target, 'exception', $e->getMessage());
             }
@@ -295,8 +301,9 @@ class ProtectedFilePrivatizer
                         fclose($stream);
                     }
                 }
-                if (! $written || ! $local->exists($temp)
-                    || hash_file('sha256', $public->path($path)) !== hash_file('sha256', $local->path($temp))) {
+                $publicHash = $public->exists($path) ? hash_file('sha256', $public->path($path)) : false;
+                $privateHash = $local->exists($temp) ? hash_file('sha256', $local->path($temp)) : false;
+                if (! $written || $publicHash === false || $privateHash === false || ! hash_equals($publicHash, $privateHash)) {
                     if ($local->exists($temp)) {
                         $local->delete($temp);
                     }
