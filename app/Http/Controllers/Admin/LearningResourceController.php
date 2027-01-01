@@ -107,6 +107,28 @@ class LearningResourceController extends CrudController
         }
     }
 
+    protected function afterSave(Model $record, bool $created): void
+    {
+        if ($record->is_free) {
+            return;
+        }
+
+        $privatizer = app(ProtectedFilePrivatizer::class);
+        foreach (['file_path', 'media_url'] as $field) {
+            $path = $record->{$field};
+            if (! $path) {
+                continue;
+            }
+            DB::afterCommit(function () use ($privatizer, $path, $record, $field) {
+                $privatizer->removePublicIfUnreferenced((string) $path, [
+                    'table' => 'resources',
+                    'id' => (int) $record->id,
+                    'field' => $field,
+                ]);
+            });
+        }
+    }
+
     protected function prepareData(array $data, ?Model $record, Request $request): array
     {
         if (empty($data['slug'])) {
@@ -120,7 +142,7 @@ class LearningResourceController extends CrudController
             $excluding = ['table' => 'resources', 'id' => (int) ($record?->id ?? 0)];
             foreach (['file_path', 'media_url'] as $field) {
                 if (! empty($data[$field])) {
-                    $result = $privatizer->privatizeReference((string) $data[$field], $excluding);
+                    $result = $privatizer->stageReference((string) $data[$field]);
                     if (! $result['ok']) {
                         throw ValidationException::withMessages([$field => $result['message']]);
                     }
