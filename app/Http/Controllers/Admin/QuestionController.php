@@ -16,6 +16,8 @@ use Illuminate\View\View;
 
 class QuestionController extends CrudController
 {
+    private ?int $moveSourceExerciseId = null;
+
     protected function model(): string
     {
         return Question::class;
@@ -205,8 +207,6 @@ class QuestionController extends CrudController
         }
         $this->moveSourceExerciseId = null;
     }
-
-    private ?int $moveSourceExerciseId = null;
 
     protected function beforeUpdate(Model $record, array $data): array
     {
