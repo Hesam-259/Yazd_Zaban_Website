@@ -228,7 +228,15 @@ class ExerciseService
     public function exerciseForAttempt(ExerciseAttempt $attempt): Exercise
     {
         $snapshot = is_array($attempt->exercise_snapshot) ? $attempt->exercise_snapshot : [];
-        $current = $attempt->exercise;
+        $current = $attempt->exercise?->loadMissing('course');
+        $paidCourse = $current?->course && (int) $current->course->finalPrice() > 0;
+        $mediaUrl = $snapshot['media_url'] ?? $current?->media_url;
+        $mediaSnapshot = $snapshot['media_snapshot'] ?? null;
+        if ($paidCourse && (($mediaUrl && preg_match('#^(https?:)?//#i', trim((string) $mediaUrl)))
+            || (is_array($mediaSnapshot) && ! empty($mediaSnapshot['external'])))) {
+            $mediaUrl = null;
+            $mediaSnapshot = null;
+        }
         $exercise = new Exercise;
         $exercise->setAttribute('id', (int) $attempt->exercise_id);
         $exercise->exists = true;
@@ -240,7 +248,7 @@ class ExerciseService
             'difficulty' => $snapshot['difficulty'] ?? $current?->difficulty ?? 'medium',
             'instructions' => $snapshot['instructions'] ?? $current?->instructions,
             'passage' => $snapshot['passage'] ?? $current?->passage,
-            'media_url' => $snapshot['media_url'] ?? $current?->media_url,
+            'media_url' => $mediaUrl,
             'time_limit_minutes' => $snapshot['time_limit_minutes'] ?? $current?->time_limit_minutes,
             'randomized' => $snapshot['randomized'] ?? (bool) ($current?->randomized ?? false),
             'is_published' => $snapshot['is_published'] ?? (bool) ($current?->is_published ?? true),
@@ -248,7 +256,7 @@ class ExerciseService
             'created_by' => $snapshot['created_by'] ?? $current?->created_by,
             'content_version' => $snapshot['content_version'] ?? $attempt->content_version ?? 1,
         ]);
-        $exercise->setAttribute('snapshot_media', $snapshot['media_snapshot'] ?? null);
+        $exercise->setAttribute('snapshot_media', $mediaSnapshot);
         if ($current && $current->relationLoaded('course')) {
             $exercise->setRelation('course', $current->course);
         }
@@ -424,17 +432,34 @@ class ExerciseService
     {
         $snapshot = $attempt->question_snapshot;
         $legacy = ! is_array($snapshot) || $snapshot === [];
+        $exercise = $attempt->exercise?->loadMissing('course');
+        $paidCourse = $exercise?->course && (int) $exercise->course->finalPrice() > 0;
         if ($legacy) {
-            $exercise = $attempt->exercise;
             $snapshot = $exercise ? $this->snapshotQuestions($exercise) : [];
         }
         $order = is_array($attempt->question_order) && $attempt->question_order ? $attempt->question_order : array_map(fn ($q) => (int) $q['id'], $snapshot);
-        $questions = collect($snapshot)->map(function ($data) use ($legacy) {
+        $questions = collect($snapshot)->map(function ($data) use ($legacy, $paidCourse) {
+            $imagePath = $data['image_path'] ?? null;
+            $audioUrl = $data['audio_url'] ?? null;
+            $imageMedia = $data['image_media'] ?? null;
+            $audioMedia = $data['audio_media'] ?? null;
+            if ($paidCourse) {
+                if (($imagePath && preg_match('#^(https?:)?//#i', trim((string) $imagePath)))
+                    || (is_array($imageMedia) && ! empty($imageMedia['external']))) {
+                    $imagePath = null;
+                    $imageMedia = null;
+                }
+                if (($audioUrl && preg_match('#^(https?:)?//#i', trim((string) $audioUrl)))
+                    || (is_array($audioMedia) && ! empty($audioMedia['external']))) {
+                    $audioUrl = null;
+                    $audioMedia = null;
+                }
+            }
             $q = new Question([
                 'type' => $data['type'] ?? 'multiple_choice',
                 'question' => $data['question'] ?? '',
-                'image_path' => $data['image_path'] ?? null,
-                'audio_url' => $data['audio_url'] ?? null,
+                'image_path' => $imagePath,
+                'audio_url' => $audioUrl,
                 'options' => $data['options'] ?? [],
                 'correct_answer' => $data['correct_answer'] ?? null,
                 'explanation' => $data['explanation'] ?? null,
@@ -442,8 +467,8 @@ class ExerciseService
                 'position' => $data['position'] ?? 0,
             ]);
             $q->setAttribute('id', (int) ($data['id'] ?? 0));
-            $q->setAttribute('snapshot_image_media', $data['image_media'] ?? null);
-            $q->setAttribute('snapshot_audio_media', $data['audio_media'] ?? null);
+            $q->setAttribute('snapshot_image_media', $imageMedia);
+            $q->setAttribute('snapshot_audio_media', $audioMedia);
             $q->setAttribute('legacy_snapshot', $legacy);
 
             return $q;
