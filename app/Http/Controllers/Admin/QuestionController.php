@@ -118,9 +118,18 @@ class QuestionController extends CrudController
         if (! $exerciseIds) {
             return;
         }
-        $courseIds = Exercise::query()->whereIn('id', $exerciseIds)->whereNotNull('course_id')->pluck('course_id')->map(fn ($v) => (int) $v)->unique()->sort()->values();
+        $courseMap = Exercise::query()->whereIn('id', $exerciseIds)->pluck('course_id', 'id');
+        $courseIds = $courseMap->filter()->map(fn ($v) => (int) $v)->unique()->sort()->values();
         if ($courseIds->isNotEmpty()) {
             Course::query()->whereIn('id', $courseIds)->orderBy('id')->lockForUpdate()->get();
+        }
+
+        // Lock parent exercises after their courses, matching the exercise CRUD lock order.
+        $lockedExercises = Exercise::query()->whereIn('id', $exerciseIds)->orderBy('id')->lockForUpdate()->get(['id', 'course_id'])->keyBy('id');
+        foreach ($courseMap as $exerciseId => $courseId) {
+            if ((int) ($lockedExercises->get($exerciseId)?->course_id ?? 0) !== (int) ($courseId ?? 0)) {
+                throw new \\RuntimeException(__('The exercise changed while this question was being saved. Reload and try again.'));
+            }
         }
     }
 
@@ -172,6 +181,11 @@ class QuestionController extends CrudController
 
     protected function afterSave(Model $record, bool $created): void
     {
+        $exercise = Exercise::query()->with('course')->find($record->exercise_id);
+        if (! $exercise?->course || (int) $exercise->course->finalPrice() <= 0) {
+            return;
+        }
+
         foreach (['image_path', 'audio_url'] as $field) {
             $path = $record->{$field};
             if (! $path) {
