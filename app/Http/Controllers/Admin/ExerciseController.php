@@ -137,8 +137,7 @@ class ExerciseController extends CrudController
         if (! empty($data['media_url'])) {
             $course = $courseId ? Course::query()->find($courseId) : null;
             if ($course && (int) $course->finalPrice() > 0) {
-                $result = app(ProtectedFilePrivatizer::class)
-                    ->privatizeReference((string) $data['media_url'], ['table' => 'exercises', 'id' => (int) ($record?->id ?? 0)]);
+                $result = app(ProtectedFilePrivatizer::class)->stageReference((string) $data['media_url']);
                 if (! $result['ok']) {
                     throw ValidationException::withMessages(['media_url' => $result['message']]);
                 }
@@ -181,6 +180,22 @@ class ExerciseController extends CrudController
         }
 
         return $data;
+    }
+
+    protected function afterSave(Model $record, bool $created): void
+    {
+        $path = $record->media_url;
+        if (! $path || ! $record->course || (int) $record->course->finalPrice() <= 0) {
+            return;
+        }
+
+        DB::afterCommit(function () use ($path, $record) {
+            app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced((string) $path, [
+                'table' => 'exercises',
+                'id' => (int) $record->id,
+                'field' => 'media_url',
+            ]);
+        });
     }
 
     protected function beforeUpdate(Model $record, array $data): array
