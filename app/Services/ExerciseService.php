@@ -81,9 +81,9 @@ class ExerciseService
     }
 
     /** @return array<int, array<string, mixed>> */
-    public function snapshotQuestions(Exercise $exercise): array
+    public function snapshotQuestions(Exercise $exercise, ?bool $allowExternalMedia = null): array
     {
-        $allowExternalMedia = $this->allowsExternalMedia($exercise);
+        $allowExternalMedia ??= $this->allowsExternalMedia($exercise);
 
         return $exercise->questions()->get()->map(fn (Question $q) => [
             'id' => (int) $q->id,
@@ -435,7 +435,7 @@ class ExerciseService
         $exercise = $attempt->exercise?->loadMissing('course');
         $paidCourse = $exercise?->course && (int) $exercise->course->finalPrice() > 0;
         if ($legacy) {
-            $snapshot = $exercise ? $this->snapshotQuestions($exercise) : [];
+            $snapshot = $exercise ? $this->snapshotQuestions($exercise, true) : [];
         }
         $order = is_array($attempt->question_order) && $attempt->question_order ? $attempt->question_order : array_map(fn ($q) => (int) $q['id'], $snapshot);
         $questions = collect($snapshot)->map(function ($data) use ($legacy, $paidCourse) {
