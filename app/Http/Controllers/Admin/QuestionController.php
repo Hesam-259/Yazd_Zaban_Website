@@ -9,12 +9,15 @@ use App\Services\ProtectedFilePrivatizer;
 use App\Support\QuestionValidator;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Illuminate\View\View;
 
 class QuestionController extends CrudController
 {
+    private ?int $moveSourceExerciseId = null;
+
     protected function model(): string
     {
         return Question::class;
@@ -118,9 +121,18 @@ class QuestionController extends CrudController
         if (! $exerciseIds) {
             return;
         }
-        $courseIds = Exercise::query()->whereIn('id', $exerciseIds)->whereNotNull('course_id')->pluck('course_id')->map(fn ($v) => (int) $v)->unique()->sort()->values();
+        $courseMap = Exercise::query()->whereIn('id', $exerciseIds)->pluck('course_id', 'id');
+        $courseIds = $courseMap->filter()->map(fn ($v) => (int) $v)->unique()->sort()->values();
         if ($courseIds->isNotEmpty()) {
             Course::query()->whereIn('id', $courseIds)->orderBy('id')->lockForUpdate()->get();
+        }
+
+        // Lock parent exercises after their courses, matching the exercise CRUD lock order.
+        $lockedExercises = Exercise::query()->whereIn('id', $exerciseIds)->orderBy('id')->lockForUpdate()->get(['id', 'course_id'])->keyBy('id');
+        foreach ($courseMap as $exerciseId => $courseId) {
+            if ((int) ($lockedExercises->get($exerciseId)?->course_id ?? 0) !== (int) ($courseId ?? 0)) {
+                throw new \RuntimeException(__('The exercise changed while this question was being saved. Reload and try again.'));
+            }
         }
     }
 
@@ -158,8 +170,7 @@ class QuestionController extends CrudController
         if ($exercise && $exercise->course && (int) $exercise->course->finalPrice() > 0) {
             foreach (['image_path', 'audio_url'] as $field) {
                 if (! empty($data[$field])) {
-                    $result = app(ProtectedFilePrivatizer::class)
-                        ->privatizeReference((string) $data[$field], ['table' => 'questions', 'id' => (int) ($record?->id ?? 0)]);
+                    $result = app(ProtectedFilePrivatizer::class)->stageReference((string) $data[$field]);
                     if (! $result['ok']) {
                         throw ValidationException::withMessages([$field => $result['message']]);
                     }
@@ -171,7 +182,31 @@ class QuestionController extends CrudController
         return $data;
     }
 
-    private ?int $moveSourceExerciseId = null;
+    protected function afterSave(Model $record, bool $created): void
+    {
+        $exercise = Exercise::query()->with('course')->find($record->exercise_id);
+        if ($exercise?->course && (int) $exercise->course->finalPrice() > 0) {
+            foreach (['image_path', 'audio_url'] as $field) {
+                $path = $record->{$field};
+                if (! $path) {
+                    continue;
+                }
+                DB::afterCommit(function () use ($path, $record, $field) {
+                    app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced((string) $path, [
+                        'table' => 'questions',
+                        'id' => (int) $record->id,
+                        'field' => $field,
+                    ]);
+                });
+            }
+        }
+
+        Exercise::query()->whereKey($record->exercise_id)->increment('content_version');
+        if (! $created && $this->moveSourceExerciseId && $this->moveSourceExerciseId !== (int) $record->exercise_id) {
+            Exercise::query()->whereKey($this->moveSourceExerciseId)->increment('content_version');
+        }
+        $this->moveSourceExerciseId = null;
+    }
 
     protected function beforeUpdate(Model $record, array $data): array
     {
@@ -186,15 +221,6 @@ class QuestionController extends CrudController
         }
 
         return $data;
-    }
-
-    protected function afterSave(Model $record, bool $created): void
-    {
-        Exercise::query()->whereKey($record->exercise_id)->increment('content_version');
-        if (! $created && $this->moveSourceExerciseId && $this->moveSourceExerciseId !== (int) $record->exercise_id) {
-            Exercise::query()->whereKey($this->moveSourceExerciseId)->increment('content_version');
-        }
-        $this->moveSourceExerciseId = null;
     }
 
     protected function beforeDelete(Model $record): void

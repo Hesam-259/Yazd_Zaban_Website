@@ -21,6 +21,7 @@ use App\Services\AuditService;
 use App\Services\ProtectedFilePrivatizer;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -73,8 +74,11 @@ class CourseController extends Controller
     public function update(Request $request, Course $course)
     {
         $data = $this->validated($request, $course);
-        $becomesPaid = (int) $course->finalPrice() <= 0
-            && ((int) ($data['sale_price'] ?? 0) > 0 || (int) ($data['price'] ?? 0) > 0);
+        $salePrice = $data['sale_price'] ?? null;
+        $nextFinalPrice = $salePrice !== null && (int) $salePrice < (int) $data['price']
+            ? (int) $salePrice
+            : (int) $data['price'];
+        $becomesPaid = (int) $course->finalPrice() <= 0 && $nextFinalPrice > 0;
         if (! $becomesPaid) {
             $course->update($data);
             AuditService::log('admin.courses.update', $course);
@@ -83,11 +87,11 @@ class CourseController extends Controller
         }
 
         $stagedPaths = [];
+        $removedPublicPaths = [];
         try {
-            DB::transaction(function () use ($course, $data, &$stagedPaths) {
+            DB::transaction(function () use ($course, $data, $nextFinalPrice, &$stagedPaths, &$removedPublicPaths) {
                 $locked = Course::query()->lockForUpdate()->findOrFail($course->id);
-                $actuallyBecomesPaid = (int) $locked->finalPrice() <= 0
-                    && ((int) ($data['sale_price'] ?? 0) > 0 || (int) ($data['price'] ?? 0) > 0);
+                $actuallyBecomesPaid = (int) $locked->finalPrice() <= 0 && $nextFinalPrice > 0;
                 if (! $actuallyBecomesPaid) {
                     $locked->update($data);
 
@@ -99,9 +103,14 @@ class CourseController extends Controller
 
                 // Public copies are removed only after every private copy is verified and
                 // every database reference is updated inside this transaction.
+                $public = Storage::disk('public');
                 foreach (array_unique($stagedPaths) as $path) {
+                    $hadPublicCopy = $public->exists($path);
                     if (! app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced($path)) {
                         throw ValidationException::withMessages(['price' => __('Could not remove an old public media copy.')]);
+                    }
+                    if ($hadPublicCopy && ! $public->exists($path)) {
+                        $removedPublicPaths[] = $path;
                     }
                 }
                 AuditService::log('admin.courses.update', $locked, ['became_paid' => true]);
@@ -110,7 +119,7 @@ class CourseController extends Controller
             // Filesystem deletes cannot roll back. Restore public copies so a failed
             // conversion leaves the course usable and retryable.
             $privatizer = app(ProtectedFilePrivatizer::class);
-            foreach (array_unique($stagedPaths) as $path) {
+            foreach (array_unique($removedPublicPaths) as $path) {
                 $privatizer->restorePublicCopy($path);
             }
             if ($e instanceof ValidationException) {
@@ -132,6 +141,13 @@ class CourseController extends Controller
     {
         $privatizer = app(ProtectedFilePrivatizer::class);
         $targets = [];
+        foreach (LearningResource::query()->where('course_id', $course->id)->where('is_free', false)->orderBy('id')->lockForUpdate()->get() as $resource) {
+            foreach (['file_path', 'media_url'] as $field) {
+                if (! empty($resource->{$field})) {
+                    $targets[] = ['table' => 'resources', 'id' => $resource->id, 'field' => $field, 'path' => $resource->{$field}];
+                }
+            }
+        }
         foreach (Lesson::query()->where('course_id', $course->id)->orderBy('id')->lockForUpdate()->get() as $lesson) {
             if (! $lesson->is_free_preview) {
                 foreach (['media_url', 'attachment_path'] as $field) {
@@ -167,7 +183,6 @@ class CourseController extends Controller
         }
         foreach ($normalized as [$table, $id, $field, $path]) {
             DB::table($table)->where('id', $id)->update([$field => $path]);
-            $privatizer->updateMediaAsset($path);
         }
     }
 
@@ -182,11 +197,21 @@ class CourseController extends Controller
         $privatizer = app(ProtectedFilePrivatizer::class);
         foreach (['media_url', 'attachment_path'] as $field) {
             if (! empty($data[$field])) {
-                $result = $privatizer->privatizeReference((string) $data[$field], ['table' => 'lessons', 'id' => (int) ($lessonId ?? 0)]);
+                $result = $privatizer->stageReference((string) $data[$field]);
                 if (! $result['ok']) {
                     throw ValidationException::withMessages([$field => $result['message']]);
                 }
                 $data[$field] = $result['path'];
+                $path = $result['path'];
+                if ($path !== null) {
+                    DB::afterCommit(function () use ($privatizer, $path, $lessonId, $field) {
+                        $privatizer->removePublicIfUnreferenced((string) $path, [
+                            'table' => 'lessons',
+                            'id' => (int) ($lessonId ?? 0),
+                            'field' => $field,
+                        ]);
+                    });
+                }
             }
         }
     }

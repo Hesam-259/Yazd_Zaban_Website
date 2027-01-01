@@ -11,6 +11,7 @@ use App\Services\ProtectedFilePrivatizer;
 use App\Support\QuestionValidator;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -115,6 +116,12 @@ class ExerciseController extends CrudController
         if ($ids) {
             Course::query()->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
         }
+        if ($record) {
+            $locked = Exercise::query()->lockForUpdate()->findOrFail($record->id);
+            if ((int) ($locked->course_id ?? 0) !== (int) ($record->course_id ?? 0)) {
+                throw new \RuntimeException(__('The exercise changed while it was being saved. Reload and try again.'));
+            }
+        }
     }
 
     protected function prepareData(array $data, ?Model $record, Request $request): array
@@ -134,15 +141,42 @@ class ExerciseController extends CrudController
         if (! $record) {
             $data['created_by'] = auth()->id();
         }
-        if (! empty($data['media_url'])) {
-            $course = $courseId ? Course::query()->find($courseId) : null;
-            if ($course && (int) $course->finalPrice() > 0) {
-                $result = app(ProtectedFilePrivatizer::class)
-                    ->privatizeReference((string) $data['media_url'], ['table' => 'exercises', 'id' => (int) ($record?->id ?? 0)]);
+        $course = $courseId ? Course::query()->find($courseId) : null;
+        if ($course && (int) $course->finalPrice() > 0) {
+            $privatizer = app(ProtectedFilePrivatizer::class);
+            if (! empty($data['media_url'])) {
+                $result = $privatizer->stageReference((string) $data['media_url']);
                 if (! $result['ok']) {
                     throw ValidationException::withMessages(['media_url' => $result['message']]);
                 }
                 $data['media_url'] = $result['path'];
+            }
+
+            // Moving an exercise into a paid course also protects all existing question media.
+            if ($record) {
+                $questions = $record->questions()->orderBy('id')->lockForUpdate()->get();
+                foreach ($questions as $question) {
+                    foreach (['image_path', 'audio_url'] as $field) {
+                        if (empty($question->{$field})) {
+                            continue;
+                        }
+                        $result = $privatizer->stageReference((string) $question->{$field});
+                        if (! $result['ok']) {
+                            throw ValidationException::withMessages([$field => $result['message']]);
+                        }
+                        if ($result['path'] !== null) {
+                            DB::table('questions')->where('id', $question->id)->update([$field => $result['path']]);
+                            $path = $result['path'];
+                            DB::afterCommit(function () use ($privatizer, $path, $question, $field) {
+                                $privatizer->removePublicIfUnreferenced((string) $path, [
+                                    'table' => 'questions',
+                                    'id' => (int) $question->id,
+                                    'field' => $field,
+                                ]);
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -181,6 +215,22 @@ class ExerciseController extends CrudController
         }
 
         return $data;
+    }
+
+    protected function afterSave(Model $record, bool $created): void
+    {
+        $path = $record->media_url;
+        if (! $path || ! $record->course || (int) $record->course->finalPrice() <= 0) {
+            return;
+        }
+
+        DB::afterCommit(function () use ($path, $record) {
+            app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced((string) $path, [
+                'table' => 'exercises',
+                'id' => (int) $record->id,
+                'field' => 'media_url',
+            ]);
+        });
     }
 
     protected function beforeUpdate(Model $record, array $data): array

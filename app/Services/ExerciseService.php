@@ -21,7 +21,7 @@ class ExerciseService
         return DB::transaction(function () use ($user, $exercise) {
             // Global lock order: user -> exercise -> attempt.
             User::query()->whereKey($user->id)->lockForUpdate()->first();
-            $lockedExercise = Exercise::query()->lockForUpdate()->findOrFail($exercise->id);
+            $lockedExercise = Exercise::query()->with('course')->lockForUpdate()->findOrFail($exercise->id);
             $cycleId = $this->cycleIdFor($user, $lockedExercise);
             $activeQuery = ExerciseAttempt::query()
                 ->where('exercise_id', $lockedExercise->id)
@@ -81,16 +81,18 @@ class ExerciseService
     }
 
     /** @return array<int, array<string, mixed>> */
-    public function snapshotQuestions(Exercise $exercise): array
+    public function snapshotQuestions(Exercise $exercise, ?bool $allowExternalMedia = null): array
     {
+        $allowExternalMedia ??= $this->allowsExternalMedia($exercise);
+
         return $exercise->questions()->get()->map(fn (Question $q) => [
             'id' => (int) $q->id,
             'type' => $q->type,
             'question' => $q->question,
             'image_path' => $q->image_path,
             'audio_url' => $q->audio_url,
-            'image_media' => $this->snapshotMedia($q->image_path),
-            'audio_media' => $this->snapshotMedia($q->audio_url),
+            'image_media' => $this->snapshotMedia($q->image_path, $allowExternalMedia),
+            'audio_media' => $this->snapshotMedia($q->audio_url, $allowExternalMedia),
             'options' => $q->options ?? [],
             'correct_answer' => $q->correct_answer,
             'explanation' => $q->explanation,
@@ -104,13 +106,17 @@ class ExerciseService
      * an attempt. A required local snapshot that cannot be verified aborts attempt creation
      * instead of silently creating an attempt with missing media.
      */
-    private function snapshotMedia(?string $value): ?array
+    private function snapshotMedia(?string $value, bool $allowExternalMedia = true): ?array
     {
         if (! $value) {
             return null;
         }
         $raw = trim((string) $value);
         if (preg_match('#^(https?:)?//#i', $raw) || str_starts_with($raw, 'data:')) {
+            if (! $allowExternalMedia) {
+                throw ValidationException::withMessages(['media' => __('Paid exercise media must use protected private storage. Ask an administrator to replace the public external URL.')]);
+            }
+
             return ['external' => $raw, 'path' => null];
         }
         $path = ltrim($raw, '/');
@@ -120,16 +126,21 @@ class ExerciseService
         if ($path === '' || str_contains($path, '..') || str_contains($path, "\0") || ! preg_match('#^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$#', $path)) {
             throw ValidationException::withMessages(['media' => __('Exercise media has an invalid path. Ask an administrator to fix it before starting.')]);
         }
-        $disk = null;
-        foreach (['local', 'public'] as $candidate) {
-            if (Storage::disk($candidate)->exists($path)) {
-                $disk = $candidate;
-                break;
-            }
-        }
-        if (! $disk) {
+        $local = Storage::disk('local');
+        $public = Storage::disk('public');
+        $localExists = $local->exists($path);
+        $publicExists = $public->exists($path);
+        if (! $localExists && ! $publicExists) {
             throw ValidationException::withMessages(['media' => __('Exercise media is missing. Ask an administrator to upload it again before starting.')]);
         }
+        if ($localExists && $publicExists) {
+            $localHash = hash_file('sha256', $local->path($path));
+            $publicHash = hash_file('sha256', $public->path($path));
+            if ($localHash === false || $publicHash === false || ! hash_equals($localHash, $publicHash)) {
+                throw ValidationException::withMessages(['media' => __('Public and private exercise media copies differ. Ask an administrator to resolve the conflict before starting.')]);
+            }
+        }
+        $disk = $localExists ? 'local' : 'public';
         $temp = null;
         try {
             $sourceHash = hash_file('sha256', Storage::disk($disk)->path($path));
@@ -185,6 +196,8 @@ class ExerciseService
     /** @return array<string, mixed> */
     public function snapshotExercise(Exercise $exercise): array
     {
+        $allowExternalMedia = $this->allowsExternalMedia($exercise);
+
         return [
             'title' => $exercise->title,
             'slug' => $exercise->slug,
@@ -194,7 +207,7 @@ class ExerciseService
             'instructions' => $exercise->instructions,
             'passage' => $exercise->passage,
             'media_url' => $exercise->media_url,
-            'media_snapshot' => $this->snapshotMedia($exercise->media_url),
+            'media_snapshot' => $this->snapshotMedia($exercise->media_url, $allowExternalMedia),
             'time_limit_minutes' => $exercise->time_limit_minutes,
             'randomized' => (bool) $exercise->randomized,
             'is_published' => (bool) $exercise->is_published,
@@ -204,11 +217,26 @@ class ExerciseService
         ];
     }
 
+    private function allowsExternalMedia(Exercise $exercise): bool
+    {
+        $course = $exercise->course;
+
+        return ! $course || (int) $course->finalPrice() <= 0;
+    }
+
     /** Build a read-only Exercise model from the immutable attempt snapshot. */
     public function exerciseForAttempt(ExerciseAttempt $attempt): Exercise
     {
         $snapshot = is_array($attempt->exercise_snapshot) ? $attempt->exercise_snapshot : [];
-        $current = $attempt->exercise;
+        $current = $attempt->exercise?->loadMissing('course');
+        $paidCourse = $current?->course && (int) $current->course->finalPrice() > 0;
+        $mediaUrl = $snapshot['media_url'] ?? $current?->media_url;
+        $mediaSnapshot = $snapshot['media_snapshot'] ?? null;
+        if ($paidCourse && (($mediaUrl && preg_match('#^(https?:)?//#i', trim((string) $mediaUrl)))
+            || (is_array($mediaSnapshot) && ! empty($mediaSnapshot['external'])))) {
+            $mediaUrl = null;
+            $mediaSnapshot = null;
+        }
         $exercise = new Exercise;
         $exercise->setAttribute('id', (int) $attempt->exercise_id);
         $exercise->exists = true;
@@ -220,7 +248,7 @@ class ExerciseService
             'difficulty' => $snapshot['difficulty'] ?? $current?->difficulty ?? 'medium',
             'instructions' => $snapshot['instructions'] ?? $current?->instructions,
             'passage' => $snapshot['passage'] ?? $current?->passage,
-            'media_url' => $snapshot['media_url'] ?? $current?->media_url,
+            'media_url' => $mediaUrl,
             'time_limit_minutes' => $snapshot['time_limit_minutes'] ?? $current?->time_limit_minutes,
             'randomized' => $snapshot['randomized'] ?? (bool) ($current?->randomized ?? false),
             'is_published' => $snapshot['is_published'] ?? (bool) ($current?->is_published ?? true),
@@ -228,7 +256,7 @@ class ExerciseService
             'created_by' => $snapshot['created_by'] ?? $current?->created_by,
             'content_version' => $snapshot['content_version'] ?? $attempt->content_version ?? 1,
         ]);
-        $exercise->setAttribute('snapshot_media', $snapshot['media_snapshot'] ?? null);
+        $exercise->setAttribute('snapshot_media', $mediaSnapshot);
         if ($current && $current->relationLoaded('course')) {
             $exercise->setRelation('course', $current->course);
         }
@@ -404,17 +432,34 @@ class ExerciseService
     {
         $snapshot = $attempt->question_snapshot;
         $legacy = ! is_array($snapshot) || $snapshot === [];
+        $exercise = $attempt->exercise?->loadMissing('course');
+        $paidCourse = $exercise?->course && (int) $exercise->course->finalPrice() > 0;
         if ($legacy) {
-            $exercise = $attempt->exercise;
-            $snapshot = $exercise ? $this->snapshotQuestions($exercise) : [];
+            $snapshot = $exercise ? $this->snapshotQuestions($exercise, true) : [];
         }
         $order = is_array($attempt->question_order) && $attempt->question_order ? $attempt->question_order : array_map(fn ($q) => (int) $q['id'], $snapshot);
-        $questions = collect($snapshot)->map(function ($data) use ($legacy) {
+        $questions = collect($snapshot)->map(function ($data) use ($legacy, $paidCourse) {
+            $imagePath = $data['image_path'] ?? null;
+            $audioUrl = $data['audio_url'] ?? null;
+            $imageMedia = $data['image_media'] ?? null;
+            $audioMedia = $data['audio_media'] ?? null;
+            if ($paidCourse) {
+                if (($imagePath && preg_match('#^(https?:)?//#i', trim((string) $imagePath)))
+                    || (is_array($imageMedia) && ! empty($imageMedia['external']))) {
+                    $imagePath = null;
+                    $imageMedia = null;
+                }
+                if (($audioUrl && preg_match('#^(https?:)?//#i', trim((string) $audioUrl)))
+                    || (is_array($audioMedia) && ! empty($audioMedia['external']))) {
+                    $audioUrl = null;
+                    $audioMedia = null;
+                }
+            }
             $q = new Question([
                 'type' => $data['type'] ?? 'multiple_choice',
                 'question' => $data['question'] ?? '',
-                'image_path' => $data['image_path'] ?? null,
-                'audio_url' => $data['audio_url'] ?? null,
+                'image_path' => $imagePath,
+                'audio_url' => $audioUrl,
                 'options' => $data['options'] ?? [],
                 'correct_answer' => $data['correct_answer'] ?? null,
                 'explanation' => $data['explanation'] ?? null,
@@ -422,8 +467,8 @@ class ExerciseService
                 'position' => $data['position'] ?? 0,
             ]);
             $q->setAttribute('id', (int) ($data['id'] ?? 0));
-            $q->setAttribute('snapshot_image_media', $data['image_media'] ?? null);
-            $q->setAttribute('snapshot_audio_media', $data['audio_media'] ?? null);
+            $q->setAttribute('snapshot_image_media', $imageMedia);
+            $q->setAttribute('snapshot_audio_media', $audioMedia);
             $q->setAttribute('legacy_snapshot', $legacy);
 
             return $q;

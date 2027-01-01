@@ -58,12 +58,21 @@ class LessonController extends Controller
                     ]);
                 }
                 if (! empty($data['media_url'])) {
-                    $result = app(ProtectedFilePrivatizer::class)
-                        ->privatizeReference((string) $data['media_url'], ['table' => 'lessons', 'id' => (int) $lockedLesson->id]);
+                    $result = app(ProtectedFilePrivatizer::class)->stageReference((string) $data['media_url']);
                     if (! $result['ok']) {
                         throw ValidationException::withMessages(['media_url' => $result['message']]);
                     }
                     $data['media_url'] = $result['path'];
+                    $path = $result['path'];
+                    if ($path !== null) {
+                        DB::afterCommit(function () use ($path, $lockedLesson) {
+                            app(ProtectedFilePrivatizer::class)->removePublicIfUnreferenced((string) $path, [
+                                'table' => 'lessons',
+                                'id' => (int) $lockedLesson->id,
+                                'field' => 'media_url',
+                            ]);
+                        });
+                    }
                 }
             }
             $lockedLesson->update($data);

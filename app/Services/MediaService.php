@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use RuntimeException;
+use Throwable;
 
 class MediaService
 {
@@ -43,18 +44,31 @@ class MediaService
         $base = Str::slug(pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME)) ?: 'file';
         $filename = $base.'-'.Str::lower(Str::random(10)).'.'.$extension;
         $path = $file->storeAs('media/'.date('Y/m'), $filename, $disk);
+        if (! is_string($path) || $path === '') {
+            throw new RuntimeException(__('media.upload_failed'));
+        }
 
-        return MediaAsset::create([
-            'user_id' => $user->id,
-            'disk' => $disk,
-            'path' => $path,
-            'original_name' => $file->getClientOriginalName(),
-            'filename' => $filename,
-            'mime_type' => $detected,
-            'size' => $file->getSize(),
-            'alt_text' => $alt,
-            'title' => pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME),
-        ]);
+        try {
+            return DB::transaction(fn () => MediaAsset::create([
+                'user_id' => $user->id,
+                'disk' => $disk,
+                'path' => $path,
+                'original_name' => $file->getClientOriginalName(),
+                'filename' => $filename,
+                'mime_type' => $detected,
+                'size' => $file->getSize(),
+                'alt_text' => $alt,
+                'title' => pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME),
+            ]));
+        } catch (Throwable $e) {
+            try {
+                Storage::disk($disk)->delete($path);
+            } catch (Throwable) {
+                // Preserve the original database exception; orphan cleanup can be retried operationally.
+            }
+
+            throw $e;
+        }
     }
 
     /** Normalize a stored local media reference for exact comparison. */
