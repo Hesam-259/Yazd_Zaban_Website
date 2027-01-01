@@ -138,6 +138,13 @@ class CourseController extends Controller
     {
         $privatizer = app(ProtectedFilePrivatizer::class);
         $targets = [];
+        foreach (LearningResource::query()->where('course_id', $course->id)->where('is_free', false)->orderBy('id')->lockForUpdate()->get() as $resource) {
+            foreach (['file_path', 'media_url'] as $field) {
+                if (! empty($resource->{$field})) {
+                    $targets[] = ['table' => 'resources', 'id' => $resource->id, 'field' => $field, 'path' => $resource->{$field}];
+                }
+            }
+        }
         foreach (Lesson::query()->where('course_id', $course->id)->orderBy('id')->lockForUpdate()->get() as $lesson) {
             if (! $lesson->is_free_preview) {
                 foreach (['media_url', 'attachment_path'] as $field) {
