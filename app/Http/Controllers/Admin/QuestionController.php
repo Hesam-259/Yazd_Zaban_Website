@@ -223,8 +223,6 @@ class QuestionController extends CrudController
         return $data;
     }
 
-
-
     protected function beforeDelete(Model $record): void
     {
         if ($record->exercise && $record->exercise->attempts()->exists()) {
