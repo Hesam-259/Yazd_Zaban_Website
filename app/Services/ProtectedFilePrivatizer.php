@@ -330,6 +330,10 @@ class ProtectedFilePrivatizer
         }
         $public = Storage::disk('public');
         if (! $public->exists($normalized)) {
+            if (Storage::disk('local')->exists($normalized)) {
+                $this->updateMediaAsset($normalized);
+            }
+
             return true;
         }
         if ($this->hasLegitimatePublicReference($normalized, $excluding)) {
