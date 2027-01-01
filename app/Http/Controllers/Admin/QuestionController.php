@@ -128,7 +128,7 @@ class QuestionController extends CrudController
         $lockedExercises = Exercise::query()->whereIn('id', $exerciseIds)->orderBy('id')->lockForUpdate()->get(['id', 'course_id'])->keyBy('id');
         foreach ($courseMap as $exerciseId => $courseId) {
             if ((int) ($lockedExercises->get($exerciseId)?->course_id ?? 0) !== (int) ($courseId ?? 0)) {
-                throw new \\RuntimeException(__('The exercise changed while this question was being saved. Reload and try again.'));
+                throw new \RuntimeException(__('The exercise changed while this question was being saved. Reload and try again.'));
             }
         }
     }
