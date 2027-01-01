@@ -118,7 +118,7 @@ class ExerciseController extends CrudController
         if ($record) {
             $locked = Exercise::query()->lockForUpdate()->findOrFail($record->id);
             if ((int) ($locked->course_id ?? 0) !== (int) ($record->course_id ?? 0)) {
-                throw new \\RuntimeException(__('The exercise changed while it was being saved. Reload and try again.'));
+                throw new \RuntimeException(__('The exercise changed while it was being saved. Reload and try again.'));
             }
         }
     }
