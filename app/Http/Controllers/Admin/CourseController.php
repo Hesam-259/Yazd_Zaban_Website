@@ -74,8 +74,9 @@ class CourseController extends Controller
     public function update(Request $request, Course $course)
     {
         $data = $this->validated($request, $course);
-        $nextFinalPrice = $data['sale_price'] !== null && (int) $data['sale_price'] < (int) $data['price']
-            ? (int) $data['sale_price']
+        $salePrice = $data['sale_price'] ?? null;
+        $nextFinalPrice = $salePrice !== null && (int) $salePrice < (int) $data['price']
+            ? (int) $salePrice
             : (int) $data['price'];
         $becomesPaid = (int) $course->finalPrice() <= 0 && $nextFinalPrice > 0;
         if (! $becomesPaid) {
