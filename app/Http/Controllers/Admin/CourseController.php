@@ -173,7 +173,6 @@ class CourseController extends Controller
         }
         foreach ($normalized as [$table, $id, $field, $path]) {
             DB::table($table)->where('id', $id)->update([$field => $path]);
-            $privatizer->updateMediaAsset($path);
         }
     }
 
